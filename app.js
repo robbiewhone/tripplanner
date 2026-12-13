@@ -1,0 +1,460 @@
+/* Milan trip planner: Google Maps + Places (New) + Routes */
+'use strict';
+const KEY = CONFIG.GOOGLE_KEY;
+const LS = 'trip-planner-v1';
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const DAYS = (() => { const out = []; let d = new Date(CONFIG.TRIP.from + 'T12:00:00'); const end = new Date(CONFIG.TRIP.to + 'T12:00:00');
+  while (d <= end) { out.push(d.toISOString().slice(0, 10)); d = new Date(d.getTime() + 864e5); } return out; })();
+const dayLabel = k => { const d = new Date(k + 'T12:00:00'); return [d.toLocaleDateString('en-GB',{weekday:'short'}), d.getDate() + ' ' + d.toLocaleDateString('en-GB',{month:'short'})]; };
+
+/* ---------- state ---------- */
+let U = { flats: FLATS, active: 'all', tab: 'explore', ex: 'guide', saved: {}, plan: {}, day: DAYS[0], showGuide: true };
+try { Object.assign(U, JSON.parse(localStorage.getItem(LS)) || {}); } catch (e) {}
+DAYS.forEach(d => U.plan[d] = U.plan[d] || []);
+if (!DAYS.includes(U.day)) U.day = DAYS[0];
+const save = () => { try { localStorage.setItem(LS, JSON.stringify(U)); } catch (e) {} };
+
+const P = {};                      // every known place by id
+GUIDE.forEach(g => P[g.id] = { ...g, src: 'guide' });
+Object.values(U.saved).forEach(p => P[p.id] = { ...P[p.id], ...p });
+let results = [], lastQuery = '', sel = null, hover = null;
+const flatsOn = () => U.active === 'all' ? U.flats : U.flats.filter(f => f.id === U.active);
+const catOf = p => CATS[p.c] || ['Place', '#d93025'];
+
+/* ---------- utilities ---------- */
+function toast(msg, ms = 3500) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => t.hidden = true, ms); }
+function km(a, b) { const R = 6371, r = Math.PI / 180, dl = (b[0]-a[0])*r, dn = (b[1]-a[1])*r;
+  const x = Math.sin(dl/2)**2 + Math.cos(a[0]*r)*Math.cos(b[0]*r)*Math.sin(dn/2)**2; return 2*R*Math.asin(Math.sqrt(x)); }
+const fmtKm = d => d < 1 ? Math.round(d*1000) + ' m' : d.toFixed(d < 10 ? 1 : 0) + ' km';
+const fmtMin = m => m == null ? '…' : m < 60 ? m + ' min' : Math.floor(m/60) + ' h ' + (m%60 ? m%60 + ' min' : '');
+const priceTxt = p => ({PRICE_LEVEL_FREE:'Free',PRICE_LEVEL_INEXPENSIVE:'€',PRICE_LEVEL_MODERATE:'€€',PRICE_LEVEL_EXPENSIVE:'€€€',PRICE_LEVEL_VERY_EXPENSIVE:'€€€€'})[p] || '';
+const photoUrl = (name, w = 400) => name ? `https://places.googleapis.com/v1/${name}/media?maxWidthPx=${w}&key=${KEY}` : '';
+const gmapsPlace = p => p.uri || `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(p.n)}&query=${p.ll[0]},${p.ll[1]}`;
+const gmapsDir = (a, b) => `https://www.google.com/maps/dir/?api=1&origin=${a[0]},${a[1]}&destination=${b[0]},${b[1]}&travelmode=transit`;
+
+async function gapi(url, body, mask, method = 'POST') {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': KEY, 'X-Goog-FieldMask': mask }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const m = j.error?.message || ('HTTP ' + r.status); toast('Google: ' + m, 7000); throw new Error(m); }
+  return j;
+}
+
+/* ---------- Places (New) ---------- */
+const PFIELDS = 'id,displayName,formattedAddress,location,rating,userRatingCount,priceLevel,primaryTypeDisplayName,currentOpeningHours.openNow,photos,googleMapsUri,editorialSummary';
+function fromGoogle(g) {
+  return { id: 'G' + g.id, gid: g.id, n: g.displayName?.text || 'Place', ll: [g.location.latitude, g.location.longitude], src: 'google',
+    addr: g.formattedAddress, rating: g.rating, count: g.userRatingCount, price: g.priceLevel, type: g.primaryTypeDisplayName?.text,
+    open: g.currentOpeningHours?.openNow, photo: g.photos?.[0]?.name, uri: g.googleMapsUri, d: g.editorialSummary?.text || '' };
+}
+async function searchPlaces(q, opts = {}) {
+  const c = map.getCenter(), b = map.getBounds();
+  const radius = b ? Math.min(50000, Math.max(1500, km([c.lat(), c.lng()], [b.getNorthEast().lat(), b.getNorthEast().lng()]) * 1000)) : 8000;
+  const body = { textQuery: q, maxResultCount: 15, locationBias: { circle: { center: { latitude: c.lat(), longitude: c.lng() }, radius } } };
+  if (opts.openNow) body.openNow = true;
+  if (opts.minRating) body.minRating = opts.minRating;
+  const j = await gapi('https://places.googleapis.com/v1/places:searchText', body, PFIELDS.split(',').map(f => 'places.' + f).join(','));
+  return (j.places || []).map(fromGoogle);
+}
+async function placeDetails(p) {
+  if (p._details) return p._details;
+  if (!p.gid) { // guide place: find it on Google once
+    const cached = U.saved[p.id]?.gid;
+    if (cached) p.gid = cached;
+    else {
+      const body = { textQuery: p.n, maxResultCount: 1, locationBias: { circle: { center: { latitude: p.ll[0], longitude: p.ll[1] }, radius: 400 } } };
+      const j = await gapi('https://places.googleapis.com/v1/places:searchText', body, 'places.id,places.location');
+      const g = j.places?.[0]; if (!g || km(p.ll, [g.location.latitude, g.location.longitude]) > 1.5) return null;
+      p.gid = g.id;
+    }
+  }
+  const j = await gapi('https://places.googleapis.com/v1/places/' + p.gid, null,
+    'rating,userRatingCount,priceLevel,primaryTypeDisplayName,currentOpeningHours,regularOpeningHours.weekdayDescriptions,photos,googleMapsUri,websiteUri,reviews,editorialSummary,formattedAddress', 'GET');
+  Object.assign(p, { rating: j.rating, count: j.userRatingCount, price: j.priceLevel, type: p.type || j.primaryTypeDisplayName?.text,
+    open: j.currentOpeningHours?.openNow, photo: p.photo || j.photos?.[0]?.name, uri: j.googleMapsUri, addr: p.addr || j.formattedAddress });
+  if (U.saved[p.id]) { Object.assign(U.saved[p.id], slim(p)); save(); }
+  return p._details = j;
+}
+
+/* ---------- Routes (transit) with cache ---------- */
+const RC = JSON.parse(localStorage.getItem(LS + '-routes') || '{}');
+const rkey = (a, b) => a.map(x => x.toFixed(4)).join(',') + '>' + b.map(x => x.toFixed(4)).join(',');
+const inflight = {};
+function departIso() {
+  const now = new Date(), from = new Date(CONFIG.TRIP.from + 'T10:00:00' + CONFIG.TRIP.tz), to = new Date(CONFIG.TRIP.to + 'T22:00:00' + CONFIG.TRIP.tz);
+  return now < from ? from.toISOString() : now > to ? null : null;
+}
+async function route(a, b) {
+  const k = rkey(a, b);
+  if (RC[k]) return RC[k];
+  if (inflight[k]) return inflight[k];
+  return inflight[k] = (async () => {
+    const mask = 'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.steps.travelMode,routes.legs.steps.staticDuration,routes.legs.steps.polyline.encodedPolyline,routes.legs.steps.transitDetails.transitLine,routes.legs.steps.transitDetails.stopDetails,routes.legs.steps.transitDetails.stopCount';
+    const ll = x => ({ location: { latLng: { latitude: x[0], longitude: x[1] } } });
+    let res = null;
+    const d = km(a, b);
+    if (d > 0.9) {
+      const body = { origin: ll(a), destination: ll(b), travelMode: 'TRANSIT' };
+      const dep = departIso(); if (dep) body.departureTime = dep;
+      try { res = (await gapi('https://routes.googleapis.com/directions/v2:computeRoutes', body, mask)).routes?.[0]; } catch (e) {}
+    }
+    let walkOnly = false;
+    if (!res) { walkOnly = true; try { res = (await gapi('https://routes.googleapis.com/directions/v2:computeRoutes', { origin: ll(a), destination: ll(b), travelMode: 'WALK' }, mask)).routes?.[0]; } catch (e) {} }
+    if (!res) { delete inflight[k]; return null; }
+    const mins = Math.round(parseInt(res.duration) / 60);
+    const steps = [];
+    for (const s of res.legs?.[0]?.steps || []) {
+      const sec = parseInt(s.staticDuration || '0');
+      if (s.travelMode === 'TRANSIT' && s.transitDetails) {
+        const L = s.transitDetails.transitLine || {};
+        steps.push({ m: 'T', l: L.nameShort || L.name || L.vehicle?.name?.text || 'Transit', c: L.color || '#555', tc: L.textColor || '#fff',
+          v: L.vehicle?.type || '', from: s.transitDetails.stopDetails?.departureStop?.name, to: s.transitDetails.stopDetails?.arrivalStop?.name,
+          stops: s.transitDetails.stopCount, sec, p: s.polyline?.encodedPolyline });
+      } else {
+        const last = steps[steps.length - 1];
+        if (last && last.m === 'W') { last.sec += sec; last.p.push(s.polyline?.encodedPolyline); }
+        else steps.push({ m: 'W', sec, p: [s.polyline?.encodedPolyline] });
+      }
+    }
+    const out = { mins, walkOnly: walkOnly || !steps.some(s => s.m === 'T'), steps, poly: res.polyline?.encodedPolyline, km: (res.distanceMeters || 0) / 1000 };
+    RC[k] = out; try { localStorage.setItem(LS + '-routes', JSON.stringify(RC)); } catch (e) {}
+    return out;
+  })();
+}
+const cachedRoute = (a, b) => RC[rkey(a, b)];
+function stepsHtml(r) {
+  if (!r) return '<span class="muted small">No route found</span>';
+  return r.steps.map(s => s.m === 'W' ? (s.sec > 60 ? `<span class="walk">🚶 ${Math.round(s.sec/60)}</span>` : '')
+    : `<span class="line" style="background:${esc(s.c)};color:${esc(s.tc)}">${vIcon(s.v)} ${esc(s.l)}</span>`).join('<span class="walk">›</span>');
+}
+const vIcon = v => /SUBWAY|METRO/.test(v) ? 'Ⓜ' : /TRAM|LIGHT/.test(v) ? '🚋' : /BUS/.test(v) ? '🚌' : /RAIL|TRAIN/.test(v) ? '🚆' : /FERRY/.test(v) ? '⛴' : /FUNICULAR|CABLE|GONDOLA/.test(v) ? '🚠' : '';
+
+/* ---------- map ---------- */
+let map, AM, markers = {}, lines = [];
+window.initMap = async function () {
+  const { Map } = await google.maps.importLibrary('maps');
+  ({ AdvancedMarkerElement: AM } = await google.maps.importLibrary('marker'));
+  await google.maps.importLibrary('geometry');
+  map = new Map($('#map'), { center: { lat: CONFIG.START.lat, lng: CONFIG.START.lng }, zoom: CONFIG.START.zoom, mapId: 'DEMO_MAP_ID',
+    clickableIcons: false, streetViewControl: false, mapTypeControl: true, fullscreenControl: false, gestureHandling: 'greedy' });
+  map.addListener('rightclick', e => dropPin([e.latLng.lat(), e.latLng.lng()]));
+  map.addListener('click', () => { if (sel) closeDetail(); });
+  drawMarkers(); render();
+};
+function mkEl(p, kind, label) {
+  const el = document.createElement('div');
+  el.className = 'mk ' + kind;
+  const col = kind === 'flat' ? p.c : catOf(p)[1];
+  el.innerHTML = `<div class="pin" style="background:${esc(col)}">${kind === 'flat' ? '⌂' : kind === 'saved' ? '★' : kind === 'res' ? label : ''}</div><div class="lbl">${esc(p.n)}</div>`;
+  el.addEventListener('mouseenter', () => setHover(p.id, true));
+  el.addEventListener('mouseleave', () => setHover(null, true));
+  return el;
+}
+function drawMarkers() {
+  if (!map) return;
+  Object.values(markers).forEach(m => m.map = null); markers = {};
+  const add = (p, kind, label, z) => {
+    if (markers[p.id]) return;
+    const m = new AM({ map, position: { lat: p.ll[0], lng: p.ll[1] }, content: mkEl(p, kind, label), zIndex: z, title: p.n });
+    m.addEventListener('gmp-click', () => kind === 'flat' ? selectFlat(p.id) : openDetail(p.id));
+    markers[p.id] = m;
+  };
+  U.flats.forEach(f => add(f, 'flat', '', 1000));
+  if (sel && P[sel] && !markers[sel]) add(P[sel], U.saved[sel] ? 'saved' : 'res', '•', 900);
+  Object.keys(U.saved).forEach(id => P[id] && add(P[id], 'saved', '', 800));
+  results.forEach((p, i) => add(p, 'res', i + 1, 700));
+  if (U.showGuide) GUIDE.forEach(g => add(P[g.id], 'guide', '', 100));
+  U.flats.forEach(f => markers[f.id].content.classList.toggle('dim', U.active !== 'all' && U.active !== f.id));
+}
+function setHover(id, fromMap) {
+  if (hover && markers[hover]) markers[hover].content.classList.remove('hl');
+  document.querySelectorAll('.card.hl').forEach(c => c.classList.remove('hl'));
+  hover = id;
+  if (id && markers[id]) { markers[id].content.classList.add('hl'); markers[id].zIndex = 2000; }
+  if (id && fromMap) document.querySelectorAll(`.card[data-id="${CSS.escape(id)}"]`).forEach(c => c.classList.add('hl'));
+  if (!sel) { clearTimeout(setHover.t); if (!id) { clearLines(); return; } previewRoutes(id, true); setHover.t = setTimeout(() => previewRoutes(id), 250); }
+}
+/* hover preview: route lines + times on the marker label (cached after first fetch) */
+async function previewRoutes(id, cacheOnly) {
+  const p = P[id]; if (!p || !map) return;
+  const fl = flatsOn();
+  const rs = cacheOnly ? fl.map(f => cachedRoute(f.ll, p.ll)) : await Promise.all(fl.map(f => route(f.ll, p.ll)));
+  if (hover !== id || sel) return;
+  if (rs.every(r => !r)) return;
+  const best = Math.min(...rs.map(r => r ? r.mins : 1e9));
+  clearLines(); rs.forEach((r, k) => drawRoute(r, fl[k], r && r.mins === best));
+  const lbl = markers[id]?.content.querySelector('.lbl');
+  if (lbl) lbl.innerHTML = `${esc(p.n)}<div style="font-weight:500;margin-top:3px">${fl.map((f, k) => rs[k] ? `<span style="color:${rs[k].mins === best && fl.length > 1 ? '#047857' : '#444'}"><span class="dot" style="display:inline-block;width:8px;height:8px;background:${f.c}"></span> ${fmtMin(rs[k].mins)}</span>` : '').join(' &nbsp; ')}</div>`;
+  document.querySelectorAll(`.card[data-id="${CSS.escape(id)}"] .times`).forEach(el => el.innerHTML = timesHtml(p));
+}
+function timesHtml(p) {
+  const fl = flatsOn(); const rs = fl.map(f => cachedRoute(f.ll, p.ll)); if (rs.every(r => !r)) return '';
+  const best = Math.min(...rs.map(r => r ? r.mins : 1e9));
+  return fl.map((f, k) => rs[k] ? `<span style="margin-right:8px;${rs[k].mins === best && fl.length > 1 ? 'color:#047857;font-weight:600' : ''}"><span class="dot" style="display:inline-block;width:8px;height:8px;background:${f.c}"></span> ${fmtMin(rs[k].mins)}</span>` : '').join('');
+}
+function clearLines() { lines.forEach(l => l.setMap(null)); lines = []; }
+function drawRoute(r, flat, best) {
+  if (!r) return;
+  const dec = s => s ? google.maps.geometry.encoding.decodePath(s) : [];
+  const single = U.active !== 'all';
+  for (const s of r.steps) {
+    if (s.m === 'W') s.p.forEach(pp => lines.push(new google.maps.Polyline({ map, path: dec(pp), strokeOpacity: 0, zIndex: 5,
+      icons: [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: .9, strokeColor: single ? '#555' : flat.c, scale: 3 }, offset: '0', repeat: '10px' }] })));
+    else lines.push(new google.maps.Polyline({ map, path: dec(s.p), strokeColor: single ? s.c : flat.c, strokeWeight: best ? 6 : 4, strokeOpacity: best ? .95 : .6, zIndex: best ? 10 : 6 }));
+  }
+}
+
+/* ---------- panel rendering ---------- */
+function render() {
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === U.tab));
+  const B = $('#body');
+  B.innerHTML = U.tab === 'stays' ? staysHtml() : U.tab === 'explore' ? exploreHtml() : planHtml();
+  if (U.tab === 'stays') fillCompare();
+  if (U.tab === 'plan') fillLegs();
+  save();
+}
+document.querySelector('.tabs').addEventListener('click', e => { const t = e.target.dataset.tab; if (t) { U.tab = t; render(); } });
+
+function slim(p) { const { _details, ...rest } = p; return rest; }
+function isSaved(id) { return !!U.saved[id]; }
+function toggleSave(id) {
+  if (U.saved[id]) { delete U.saved[id]; DAYS.forEach(d => U.plan[d] = U.plan[d].filter(x => x !== id)); toast('Removed from saved'); }
+  else { U.saved[id] = slim(P[id]); toast('Saved ★'); }
+  save(); drawMarkers(); render(); if (sel === id) openDetail(id);
+}
+function cardHtml(p, extra = '') {
+  const [cn, cc] = catOf(p);
+  const img = p.photo ? `<img loading="lazy" src="${photoUrl(p.photo, 160)}" alt="">` : `<div class="ph" style="background:${cc}22;color:${cc}">●</div>`;
+  const near = flatsOn()[0]; const d = near ? fmtKm(km(near.ll, p.ll)) : '';
+  const meta = [p.rating ? `<span class="star">★</span> ${p.rating}${p.count ? ` (${p.count.toLocaleString()})` : ''}` : '', priceTxt(p.price), p.type || (p.src === 'guide' ? cn : ''),
+    p.open === true ? '<span style="color:#047857">Open</span>' : p.open === false ? '<span style="color:#b91c1c">Closed</span>' : ''].filter(Boolean).join(' · ');
+  return `<div class="card" data-id="${esc(p.id)}" draggable="${U.tab === 'plan'}">${img}<div class="grow"><div class="t">${esc(p.n)}</div>
+    <div class="m">${meta}</div><div class="m">${esc((p.d || p.addr || '').slice(0, 90))}${(p.d || p.addr || '').length > 90 ? '…' : ''}${d ? ` · ${d} from ${esc(near.n)}` : ''}</div><div class="m times">${timesHtml(p)}</div>${extra}</div>
+    <button class="savebtn ${isSaved(p.id) ? 'on' : ''}" data-save="${esc(p.id)}" title="Save">${isSaved(p.id) ? '★' : '☆'}</button></div>`;
+}
+
+/* Stays */
+function staysHtml() {
+  const fl = [{ id: 'all', n: 'Compare all stays', sub: 'Show routes from every stay', c: '#17181c' }, ...U.flats];
+  const saved = Object.keys(U.saved);
+  return `<h3>Where are you staying?</h3>
+  ${fl.map(f => `<div class="flat ${U.active === f.id ? 'on' : ''}" data-flat="${f.id}"><span class="dot" style="background:${f.c}"></span>
+    <div class="grow"><b>${esc(f.n)}</b><div class="small muted">${esc(f.sub || '')}</div></div>
+    ${f.link ? `<a class="btn sm" href="${esc(f.link)}" target="_blank" onclick="event.stopPropagation()">Listing</a>` : ''}
+    ${f.id !== 'all' && !['f1','f2'].includes(f.id) ? `<button class="btn sm" data-delflat="${f.id}">✕</button>` : ''}</div>`).join('')}
+  <details><summary>+ Add a stay to compare</summary>
+    <div class="row"><input id="flatq" type="search" placeholder="Address or hotel name, any city" class="grow"><button class="btn dark" id="flatgo">Add</button></div>
+    <p class="small muted">Tip: right-click the map to drop a pin, then "Use as a stay".</p></details>
+  <h3>Door-to-door by public transport</h3>
+  ${saved.length ? `<table class="cmp"><thead><tr><th>Saved place</th>${U.flats.map(f => `<th><span class="dot" style="display:inline-block;background:${f.c}"></span> ${esc(f.n)}</th>`).join('')}</tr></thead>
+   <tbody>${saved.map(id => `<tr data-open="${esc(id)}"><td>${esc(P[id]?.n)}</td>${U.flats.map(f => `<td data-c="${f.id}|${esc(id)}">…</td>`).join('')}</tr>`).join('')}</tbody>
+   <tfoot><tr><td><b>Average</b></td>${U.flats.map(f => `<td data-avg="${f.id}">…</td>`).join('')}</tr></tfoot></table>
+   <p class="small muted">Green = fastest. Times are Google transit times (walking if quicker).</p>`
+   : `<div class="empty">Save places with ☆ in Explore and they'll be compared here.</div>`}`;
+}
+async function fillCompare() {
+  const ids = Object.keys(U.saved); const tot = {};
+  const jobs = [];
+  for (const id of ids) for (const f of U.flats) jobs.push([f, id]);
+  let i = 0;
+  const worker = async () => { while (i < jobs.length) { const [f, id] = jobs[i++]; const r = await route(f.ll, P[id].ll); const td = document.querySelector(`td[data-c="${f.id}|${CSS.escape(id)}"]`); if (td) td.textContent = r ? fmtMin(r.mins) : '—'; tot[f.id] = (tot[f.id] || []); if (r) tot[f.id].push(r.mins); } };
+  await Promise.all([worker(), worker(), worker()]);
+  if (U.tab !== 'stays') return;
+  for (const id of ids) { const ms = U.flats.map(f => cachedRoute(f.ll, P[id].ll)?.mins ?? 1e9); const best = Math.min(...ms);
+    U.flats.forEach((f, k) => { const td = document.querySelector(`td[data-c="${f.id}|${CSS.escape(id)}"]`); if (td) td.classList.toggle('best', ms[k] === best && U.flats.length > 1); }); }
+  const avgs = U.flats.map(f => tot[f.id]?.length ? Math.round(tot[f.id].reduce((a, b) => a + b, 0) / tot[f.id].length) : null);
+  const bestAvg = Math.min(...avgs.filter(x => x != null));
+  U.flats.forEach((f, k) => { const td = document.querySelector(`td[data-avg="${f.id}"]`); if (td) { td.textContent = fmtMin(avgs[k]); td.classList.toggle('best', avgs[k] === bestAvg && U.flats.length > 1); } });
+}
+function selectFlat(id) { U.active = id; drawMarkers(); render(); if (sel) openDetail(sel); }
+
+/* Explore */
+const IDEAS = ['Aperitivo', 'Cocktail bars', 'Gay bars', 'Clubs', 'Vintage shops', 'Streetwear', 'Pizza', 'Trattoria', 'Coffee', 'Brunch', 'Museums', 'Christmas markets'];
+let filt = { openNow: false, minRating: 0, sort: 'relevance' };
+function exploreHtml() {
+  const tabs = [['search', 'Search' + (results.length ? ` (${results.length})` : '')], ['guide', 'Our guide'], ['saved', `Saved (${Object.keys(U.saved).length})`]];
+  let list = '';
+  if (U.ex === 'search') {
+    let r = results.filter(p => !filt.minRating || (p.rating || 0) >= filt.minRating);
+    const ref = flatsOn()[0]?.ll || [map?.getCenter().lat(), map?.getCenter().lng()];
+    if (filt.sort === 'rating') r = [...r].sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    if (filt.sort === 'distance') r = [...r].sort((a, b) => km(ref, a.ll) - km(ref, b.ll));
+    list = r.length ? r.map(p => cardHtml(p)).join('') : `<div class="empty">${lastQuery ? 'No results for “' + esc(lastQuery) + '”.' : 'Search anywhere: a bar, a shop, “Lake Como”, “San Siro”… Results are near where the map is looking.'}</div>`;
+  } else if (U.ex === 'guide') {
+    list = Object.entries(CATS).map(([k, [n, c]]) => { const g = GUIDE.filter(x => x.c === k); return g.length ? `<h3><span class="dot" style="display:inline-block;background:${c}"></span> ${n}</h3>` + g.map(x => cardHtml(P[x.id])).join('') : ''; }).join('')
+      + `<label class="small muted row" style="margin-top:12px"><input type="checkbox" id="showguide" ${U.showGuide ? 'checked' : ''}> Show guide places on the map</label>`;
+  } else {
+    const s = Object.keys(U.saved);
+    list = s.length ? s.map(id => cardHtml(P[id])).join('') : '<div class="empty">Nothing saved yet. Tap ☆ on any place.</div>';
+  }
+  return `<form id="sform" class="row"><input id="q" type="search" placeholder="Search places anywhere…" value="${esc(lastQuery)}" class="grow"><button class="btn dark">Search</button></form>
+  <div class="chips">${IDEAS.map(x => `<span class="chip" data-idea="${x}">${x}</span>`).join('')}</div>
+  <div class="row small"><label class="row" style="gap:5px"><input type="checkbox" id="fopen" ${filt.openNow ? 'checked' : ''}> Open now</label>
+    <select id="frate" style="width:auto"><option value="0">Any rating</option><option value="4" ${filt.minRating == 4 ? 'selected' : ''}>4.0+</option><option value="4.5" ${filt.minRating == 4.5 ? 'selected' : ''}>4.5+</option></select>
+    <select id="fsort" style="width:auto"><option value="relevance">Best match</option><option value="rating" ${filt.sort === 'rating' ? 'selected' : ''}>Top rated</option><option value="distance" ${filt.sort === 'distance' ? 'selected' : ''}>Closest to stay</option></select></div>
+  <div class="seg">${tabs.map(([k, n]) => `<button data-ex="${k}" class="${U.ex === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+  ${list}
+  <p class="small muted" style="margin-top:14px">Right-click (or long-press) the map to drop a pin anywhere.</p>`;
+}
+async function doSearch(q) {
+  if (!q) return; lastQuery = q; U.ex = 'search'; render(); toast('Searching…', 1200);
+  try {
+    results = await searchPlaces(q, { openNow: filt.openNow, minRating: filt.minRating || undefined });
+    results.forEach(p => P[p.id] = Object.assign(P[p.id] || {}, p));
+    results = results.map(p => P[p.id]);
+    drawMarkers(); render();
+    if (results.length) { const b = new google.maps.LatLngBounds(); results.forEach(p => b.extend({ lat: p.ll[0], lng: p.ll[1] })); if (results.length > 1) map.fitBounds(b, { left: 20, right: 20, top: 40, bottom: 40 }); else map.panTo(b.getCenter()); }
+  } catch (e) {}
+}
+
+/* Plan days */
+function planHtml() {
+  const stops = U.plan[U.day].filter(id => P[id]);
+  const home = flatsOn()[0] || U.flats[0];
+  const tray = Object.keys(U.saved).filter(id => !stops.includes(id));
+  return `<div class="days">${DAYS.map(d => { const [a, b] = dayLabel(d); return `<div class="day ${d === U.day ? 'on' : ''}" data-day="${d}"><b>${a} ${b.split(' ')[0]}</b><span>${U.plan[d].length} stop${U.plan[d].length === 1 ? '' : 's'}</span></div>`; }).join('')}</div>
+  <div class="row" style="margin-top:12px"><b class="grow">${dayLabel(U.day).join(' ')}</b>
+    <button class="btn sm" id="optim" title="Reorder for the shortest trip">Shortest order</button>
+    <a class="btn sm" target="_blank" href="${dayLink(home, stops)}">Open in Google Maps</a></div>
+  <div class="tl" id="tl">
+    <div class="stop home"><span class="dot" style="background:${home.c}"></span><div class="grow"><b>Start at ${esc(home.n)}</b></div></div>
+    ${stops.map((id, i) => `<div class="leg" data-leg="${i}">…</div><div class="stop" draggable="true" data-stop="${esc(id)}"><span class="n">${i + 1}</span><div class="grow"><b>${esc(P[id].n)}</b><div class="small muted">${esc(P[id].type || catOf(P[id])[0])}</div></div>
+      <button class="btn sm" data-up="${i}" title="Move up">↑</button><button class="btn sm" data-rm="${esc(id)}" title="Remove">✕</button></div>`).join('')}
+    ${stops.length ? `<div class="leg" data-leg="${stops.length}">…</div>` : '<div class="empty" style="margin:8px 0">Drag saved places here, or tap + below.</div>'}
+    <div class="stop home"><span class="dot" style="background:${home.c}"></span><div class="grow"><b>Back to ${esc(home.n)}</b></div></div>
+  </div>
+  <h3>Saved places</h3>
+  <div class="tray">${tray.length ? tray.map(id => cardHtml(P[id], `<button class="btn sm" style="margin-top:5px" data-add="${esc(id)}">+ Add to ${dayLabel(U.day)[0]}</button>`)).join('') : '<div class="empty">Save places with ☆ in Explore to plan them here.</div>'}</div>
+  <p class="small muted">Drag a stop onto another day to move it.</p>`;
+}
+function dayLink(home, stops) {
+  const pts = [home.ll, ...stops.map(id => P[id].ll), home.ll].map(x => x.join(','));
+  return 'https://www.google.com/maps/dir/' + pts.join('/');
+}
+async function fillLegs() {
+  const stops = U.plan[U.day].filter(id => P[id]); const home = flatsOn()[0] || U.flats[0];
+  const pts = [home.ll, ...stops.map(id => P[id].ll), home.ll];
+  for (let i = 0; i < pts.length - 1; i++) {
+    route(pts[i], pts[i + 1]).then(r => { const el = document.querySelector(`.leg[data-leg="${i}"]`); if (el) el.innerHTML = r ? `${fmtMin(r.mins)} &nbsp;${stepsHtml(r)}` : 'No route'; });
+  }
+}
+function optimise() {
+  const home = (flatsOn()[0] || U.flats[0]).ll; let left = [...U.plan[U.day]], cur = home, out = [];
+  while (left.length) { left.sort((a, b) => km(cur, P[a].ll) - km(cur, P[b].ll)); const n = left.shift(); out.push(n); cur = P[n].ll; }
+  U.plan[U.day] = out; render(); toast('Reordered for the shortest trip');
+}
+function addToDay(id, day = U.day) { DAYS.forEach(d => U.plan[d] = U.plan[d].filter(x => x !== id)); if (!U.saved[id]) U.saved[id] = slim(P[id]); U.plan[day].push(id); save(); drawMarkers(); render(); }
+
+/* drag and drop (plan) */
+let dragId = null;
+document.addEventListener('dragstart', e => { const el = e.target.closest('[data-stop],.tray .card'); if (!el) return; dragId = el.dataset.stop || el.dataset.id; el.classList.add('dragging'); e.dataTransfer.setData('text/plain', dragId); e.dataTransfer.effectAllowed = 'move'; });
+document.addEventListener('dragend', () => { document.querySelectorAll('.dragging,.drop').forEach(x => x.classList.remove('dragging', 'drop')); document.querySelectorAll('.ins').forEach(x => x.remove()); dragId = null; });
+document.addEventListener('dragover', e => {
+  if (!dragId) return;
+  const day = e.target.closest('.day'); document.querySelectorAll('.day.drop').forEach(x => x.classList.remove('drop'));
+  if (day) { e.preventDefault(); day.classList.add('drop'); return; }
+  const tl = e.target.closest('#tl'); if (!tl) return; e.preventDefault();
+  document.querySelectorAll('.ins').forEach(x => x.remove());
+  const stops = [...tl.querySelectorAll('[data-stop]')]; const after = stops.find(s => e.clientY < s.getBoundingClientRect().top + s.offsetHeight / 2);
+  const ins = document.createElement('div'); ins.className = 'ins';
+  if (after) after.before(ins); else (stops.length ? stops[stops.length - 1].after(ins) : tl.lastElementChild.before(ins));
+});
+document.addEventListener('drop', e => {
+  if (!dragId) return; e.preventDefault(); const id = dragId;
+  const day = e.target.closest('.day');
+  if (day) { addToDay(id, day.dataset.day); toast('Moved to ' + dayLabel(day.dataset.day).join(' ')); return; }
+  const tl = e.target.closest('#tl'); if (!tl) return;
+  const order = []; let placed = false;
+  for (const el of tl.children) { if (el.classList.contains('ins')) { order.push(id); placed = true; } else if (el.dataset.stop && el.dataset.stop !== id) order.push(el.dataset.stop); }
+  if (!placed) order.push(id);
+  DAYS.forEach(d => U.plan[d] = U.plan[d].filter(x => x !== id));
+  if (!U.saved[id]) U.saved[id] = slim(P[id]);
+  U.plan[U.day] = order; save(); drawMarkers(); render();
+});
+
+/* ---------- detail ---------- */
+async function openDetail(id) {
+  const p = P[id]; if (!p) return; sel = id;
+  const D = $('#detail'); D.hidden = false;
+  if (!markers[id]) drawMarkers();
+  const paint = (det) => {
+    const [cn, cc] = catOf(p);
+    const fl = flatsOn();
+    const rs = fl.map(f => cachedRoute(f.ll, p.ll)); const best = Math.min(...rs.map(r => r ? r.mins : 1e9));
+    const revs = (det?.reviews || []).slice(0, 4);
+    D.innerHTML = `<button class="x" id="dx">✕</button>${p.photo ? `<img class="hero" src="${photoUrl(p.photo, 800)}" alt="">` : `<div class="hero" style="background:${cc}22"></div>`}
+    <div class="in"><h2>${esc(p.n)}</h2>
+    <div class="small muted">${[p.rating ? `<span class="star">★</span> ${p.rating} (${(p.count || 0).toLocaleString()} Google reviews)` : '', priceTxt(p.price), p.type || cn,
+      p.open === true ? '<span style="color:#047857">Open now</span>' : p.open === false ? '<span style="color:#b91c1c">Closed now</span>' : ''].filter(Boolean).join(' · ')}</div>
+    ${p.addr ? `<div class="small muted" style="margin-top:4px">${esc(p.addr)}</div>` : ''}
+    ${p.d ? `<p>${esc(p.d)}</p>` : ''}${p.t ? `<p class="small" style="background:#fff8e6;padding:8px 10px;border-radius:9px">💡 ${esc(p.t)}</p>` : ''}
+    ${det?.editorialSummary?.text && det.editorialSummary.text !== p.d ? `<p class="small muted">${esc(det.editorialSummary.text)}</p>` : ''}
+    <div class="row" style="flex-wrap:wrap;margin:10px 0 14px">
+      <button class="btn ${isSaved(id) ? '' : 'dark'}" data-save="${esc(id)}">${isSaved(id) ? '★ Saved' : '☆ Save'}</button>
+      <select id="addday" class="btn" style="width:auto"><option value="">+ Add to day…</option>${DAYS.map(d => `<option value="${d}">${dayLabel(d).join(' ')}</option>`).join('')}</select>
+      <a class="btn" target="_blank" href="${esc(gmapsPlace(p))}">Google Maps</a>
+      ${p.link ? `<a class="btn" target="_blank" href="${esc(p.link[1])}">${esc(p.link[0])}</a>` : ''}${det?.websiteUri ? `<a class="btn" target="_blank" href="${esc(det.websiteUri)}">Website</a>` : ''}</div>
+    <h3>Getting there</h3>
+    ${fl.map((f, k) => { const r = rs[k]; return `<div class="route ${r && r.mins === best && fl.length > 1 ? 'best' : ''}"><div class="h"><span><span class="dot" style="display:inline-block;background:${f.c}"></span> From ${esc(f.n)}</span><span>${r ? fmtMin(r.mins) : '…'}</span></div>
+      <div>${r ? stepsHtml(r) : '<span class="muted small">Working it out…</span>'}</div>
+      ${r ? `<div class="small muted" style="margin-top:5px">${r.steps.filter(s => s.m === 'T').map(s => `${esc(s.l)}: ${esc(s.from)} → ${esc(s.to)}${s.stops ? ` (${s.stops} stops)` : ''}`).join('<br>')}</div>` : ''}
+      <a class="small" target="_blank" href="${gmapsDir(f.ll, p.ll)}">Directions in Google Maps ↗</a></div>`; }).join('')}
+    ${det?.regularOpeningHours?.weekdayDescriptions ? `<details><summary>Opening hours</summary><div class="small">${det.regularOpeningHours.weekdayDescriptions.map(esc).join('<br>')}</div></details>` : ''}
+    ${revs.length ? `<h3>Google reviews</h3>${revs.map(r => `<div class="rev"><div class="a">${r.authorAttribution?.uri ? `<a href="${esc(r.authorAttribution.uri)}" target="_blank">${esc(r.authorAttribution.displayName)}</a>` : esc(r.authorAttribution?.displayName || '')} · ${'★'.repeat(r.rating || 0)} · ${esc(r.relativePublishTimeDescription || '')}</div>${esc(r.text?.text || r.originalText?.text || '')}</div>`).join('')}` : ''}
+    ${p.src === 'pin' ? `<button class="btn" id="asflat">Use as a stay</button>` : ''}
+    </div>`;
+    clearLines(); rs.forEach((r, k) => drawRoute(r, fl[k], r && r.mins === best));
+  };
+  paint(p._details);
+  const fit = () => { const b = new google.maps.LatLngBounds(); b.extend({ lat: p.ll[0], lng: p.ll[1] }); flatsOn().forEach(f => b.extend({ lat: f.ll[0], lng: f.ll[1] }));
+    const wide = innerWidth > 760; map.fitBounds(b, { left: 40, top: 60, bottom: 60, right: wide ? 410 : 40 }); };
+  fit();
+  setHover(id);
+  await Promise.all(flatsOn().map(f => route(f.ll, p.ll)));
+  if (sel === id) paint(p._details);
+  if (p.src !== 'pin') { try { await placeDetails(p); } catch (e) {} if (sel === id) paint(p._details); }
+}
+function closeDetail() { sel = null; $('#detail').hidden = true; clearLines(); setHover(null); }
+function dropPin(ll) {
+  const id = 'pin' + Date.now(); P[id] = { id, n: 'Dropped pin', ll, src: 'pin', c: 'pin', d: ll.map(x => x.toFixed(5)).join(', ') };
+  results = [P[id], ...results.filter(p => p.src !== 'pin')]; drawMarkers(); openDetail(id); if (U.tab === 'explore') render();
+}
+
+/* ---------- events ---------- */
+document.addEventListener('click', async e => {
+  const t = e.target;
+  const s = t.closest('[data-save]'); if (s) { e.stopPropagation(); toggleSave(s.dataset.save); return; }
+  if (t.closest('#dx')) { closeDetail(); return; }
+  if (t.id === 'asflat' && sel) { const p = P[sel]; const name = prompt('Name this stay', 'New stay'); if (!name) return;
+    U.flats.push({ id: 'f' + Date.now(), n: name, sub: p.d, ll: p.ll, c: ['#059669','#d97706','#7c3aed','#0891b2'][U.flats.length % 4] }); save(); closeDetail(); drawMarkers(); U.tab = 'stays'; render(); return; }
+  const add = t.closest('[data-add]'); if (add) { addToDay(add.dataset.add); return; }
+  const rm = t.closest('[data-rm]'); if (rm) { U.plan[U.day] = U.plan[U.day].filter(x => x !== rm.dataset.rm); render(); return; }
+  const up = t.closest('[data-up]'); if (up) { const i = +up.dataset.up, a = U.plan[U.day]; if (i > 0) [a[i - 1], a[i]] = [a[i], a[i - 1]]; render(); return; }
+  if (t.id === 'optim') { optimise(); return; }
+  const day = t.closest('[data-day]'); if (day) { U.day = day.dataset.day; render(); return; }
+  const ex = t.closest('[data-ex]'); if (ex) { U.ex = ex.dataset.ex; render(); return; }
+  const idea = t.closest('[data-idea]'); if (idea) { doSearch(idea.dataset.idea); return; }
+  const del = t.closest('[data-delflat]'); if (del) { e.stopPropagation(); U.flats = U.flats.filter(f => f.id !== del.dataset.delflat); if (U.active === del.dataset.delflat) U.active = 'all'; drawMarkers(); render(); return; }
+  const fl = t.closest('[data-flat]'); if (fl && !t.closest('a')) { selectFlat(fl.dataset.flat); return; }
+  if (t.id === 'flatgo') { const q = $('#flatq').value.trim(); if (!q) return;
+    try { const r = (await searchPlaces(q))[0]; if (!r) return toast('Couldn’t find that address');
+      U.flats.push({ id: 'f' + Date.now(), n: r.n, sub: r.addr, ll: r.ll, c: ['#059669','#d97706','#7c3aed','#0891b2'][U.flats.length % 4] }); drawMarkers(); render(); toast('Added ' + r.n); } catch (e) {} return; }
+  const op = t.closest('[data-open]'); if (op) { openDetail(op.dataset.open); return; }
+  const card = t.closest('.card[data-id]'); if (card && !t.closest('button,a')) { openDetail(card.dataset.id); }
+});
+document.addEventListener('submit', e => { if (e.target.id === 'sform') { e.preventDefault(); doSearch($('#q').value.trim()); } });
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.id === 'fopen') { filt.openNow = t.checked; if (lastQuery) doSearch(lastQuery); }
+  if (t.id === 'frate') { filt.minRating = +t.value; render(); }
+  if (t.id === 'fsort') { filt.sort = t.value; render(); }
+  if (t.id === 'showguide') { U.showGuide = t.checked; drawMarkers(); save(); }
+  if (t.id === 'addday' && t.value && sel) { addToDay(sel, t.value); toast('Added to ' + dayLabel(t.value).join(' ')); openDetail(sel); }
+});
+document.addEventListener('mouseover', e => { const c = e.target.closest('.card[data-id],[data-stop],tr[data-open]'); const id = c && (c.dataset.id || c.dataset.stop || c.dataset.open); if (!sel && id !== hover && (id || !e.target.closest('#map'))) setHover(id || null); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && sel) closeDetail(); });
+
+/* ---------- boot ---------- */
+render();
+if (!KEY || KEY.startsWith('PASTE')) toast('Add your Google API key to config.js', 1e9);
+else { const s = document.createElement('script'); s.src = `https://maps.googleapis.com/maps/api/js?key=${KEY}&v=weekly&loading=async&callback=initMap`; s.async = true; document.head.appendChild(s); }

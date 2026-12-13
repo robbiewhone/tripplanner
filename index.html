@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Milan trip planner</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="panel">
+    <nav class="tabs">
+      <button data-tab="stays">Stays</button>
+      <button data-tab="explore">Explore</button>
+      <button data-tab="plan">Plan days</button>
+    </nav>
+    <div id="body"></div>
+  </aside>
+  <main id="mapwrap">
+    <div id="map"></div>
+    <div id="detail" hidden></div>
+    <div id="toast" hidden></div>
+  </main>
+</div>
+<script src="config.js"></script>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
