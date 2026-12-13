@@ -490,11 +490,11 @@ async function openDetail(id) {
   if (sel === id) paint(p._details);
   if (p.src !== 'pin') { try { await placeDetails(p); } catch (e) {} if (sel === id) paint(p._details); }
 }
-async function openGooglePlace(gid) {
+async function openGooglePlace(gid, session) {
   const id = 'G' + gid;
   if (!P[id]) {
     try {
-      const g = freshDC(gid)?.location ? freshDC(gid) : await gapi('https://places.googleapis.com/v1/places/' + gid, null, 'id,displayName,location,' + DFIELDS, 'GET');
+      const g = freshDC(gid)?.location ? freshDC(gid) : await gapi('https://places.googleapis.com/v1/places/' + gid + (session ? '?sessionToken=' + session : ''), null, 'id,displayName,location,' + DFIELDS, 'GET');
       keepDetails(gid, g);
       P[id] = fromGoogle(g); P[id]._details = g; P[id].open = g.currentOpeningHours?.openNow;
     } catch (e) { return; }
@@ -546,7 +546,57 @@ document.addEventListener('change', e => {
   if (t.id === 'addday' && t.value && sel) { addToDay(sel, t.value); toast('Added to ' + dayLabel(t.value).join(' ')); openDetail(sel); }
 });
 document.addEventListener('mouseover', e => { const c = e.target.closest('.card[data-id],[data-stop],tr[data-open]'); const id = c && (c.dataset.id || c.dataset.stop || c.dataset.open); if (!sel && id !== hover && (id || !e.target.closest('#map'))) setHover(id || null); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && sel) closeDetail(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && sel && !e.target.closest('input')) closeDetail(); });
+
+/* ---------- autocomplete (search box + area box) ---------- */
+const AC = { cache: {}, items: [], idx: -1, input: null, t: 0, session: null };
+const newSession = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
+function acBox(input) {
+  let box = input.parentElement.querySelector('.ac');
+  if (!box) { box = document.createElement('div'); box.className = 'ac'; input.parentElement.style.position = 'relative'; input.parentElement.appendChild(box); }
+  return box;
+}
+function acClose() { document.querySelectorAll('.ac').forEach(b => b.remove()); AC.items = []; AC.idx = -1; }
+async function acFetch(input) {
+  const q = input.value.trim(), area = input.id === 'aq';
+  if (q.length < 2) return acClose();
+  AC.session = AC.session || newSession();
+  const body = { input: q, sessionToken: AC.session };
+  if (area) body.includedPrimaryTypes = ['(regions)'];
+  else { body.includeQueryPredictions = true; body.locationRestriction = { rectangle: areaRect() }; }
+  const key = (area ? 'A|' : 'S|' + U.area.name + '|') + q.toLowerCase();
+  let sug = AC.cache[key];
+  if (!sug) {
+    try { sug = (await gapi('https://places.googleapis.com/v1/places:autocomplete', body, '*')).suggestions || []; } catch (e) { return; }
+    AC.cache[key] = sug;
+  }
+  if (input.value.trim() !== q || document.activeElement !== input) return;
+  AC.input = input; AC.idx = -1;
+  AC.items = sug.slice(0, 7).map(s => s.placePrediction
+    ? { kind: 'place', id: s.placePrediction.placeId, main: s.placePrediction.structuredFormat?.mainText?.text || s.placePrediction.text?.text, sub: s.placePrediction.structuredFormat?.secondaryText?.text || '' }
+    : { kind: 'query', main: s.queryPrediction?.text?.text || '', sub: '' }).filter(x => x.main);
+  if (!area) AC.items.unshift({ kind: 'query', main: q, sub: 'Search in ' + U.area.name, typed: true });
+  const box = acBox(input);
+  box.innerHTML = AC.items.map((it, i) => `<div class="aci" data-ac="${i}"><span class="aco">${it.kind === 'place' ? (area ? '📍' : '●') : '🔍'}</span><div class="grow"><div>${esc(it.main)}</div>${it.sub ? `<div class="small muted">${esc(it.sub)}</div>` : ''}</div></div>`).join('');
+}
+function acPick(i) {
+  const it = AC.items[i], input = AC.input; if (!it || !input) return;
+  const session = AC.session; AC.session = null; acClose();
+  if (input.id === 'aq') { input.value = it.main; setArea(it.main + (it.sub ? ', ' + it.sub : '')); return; }
+  if (it.kind === 'place') { input.value = it.main; openGooglePlace(it.id, session); }
+  else { input.value = it.main; doSearch(it.main); }
+}
+document.addEventListener('input', e => { if (e.target.id === 'q' || e.target.id === 'aq') { clearTimeout(AC.t); const inp = e.target; AC.t = setTimeout(() => acFetch(inp), 220); } });
+document.addEventListener('keydown', e => {
+  if (!AC.items.length || (e.target.id !== 'q' && e.target.id !== 'aq')) return;
+  const rows = document.querySelectorAll('.ac .aci');
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); AC.idx = (AC.idx + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length; rows.forEach((r, k) => r.classList.toggle('on', k === AC.idx)); }
+  else if (e.key === 'Enter' && AC.idx >= 0) { e.preventDefault(); acPick(AC.idx); }
+  else if (e.key === 'Escape') acClose();
+  else if (e.key === 'Enter') acClose();
+});
+document.addEventListener('mousedown', e => { const r = e.target.closest('[data-ac]'); if (r) { e.preventDefault(); acPick(+r.dataset.ac); } else if (!e.target.closest('.ac')) acClose(); });
+document.addEventListener('focusout', e => { if (e.target.id === 'q' || e.target.id === 'aq') setTimeout(() => { if (!document.activeElement?.closest?.('.ac')) acClose(); }, 150); });
 
 /* ---------- boot ---------- */
 render();
