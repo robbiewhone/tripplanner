@@ -131,15 +131,19 @@ function stepsHtml(r) {
 const vIcon = v => /SUBWAY|METRO/.test(v) ? 'Ⓜ' : /TRAM|LIGHT/.test(v) ? '🚋' : /BUS/.test(v) ? '🚌' : /RAIL|TRAIN/.test(v) ? '🚆' : /FERRY/.test(v) ? '⛴' : /FUNICULAR|CABLE|GONDOLA/.test(v) ? '🚠' : '';
 
 /* ---------- map ---------- */
-let map, AM, markers = {}, lines = [];
+let map, AM, transit, markers = {}, lines = [];
 window.initMap = async function () {
   const { Map } = await google.maps.importLibrary('maps');
   ({ AdvancedMarkerElement: AM } = await google.maps.importLibrary('marker'));
   await google.maps.importLibrary('geometry');
   map = new Map($('#map'), { center: { lat: CONFIG.START.lat, lng: CONFIG.START.lng }, zoom: CONFIG.START.zoom, mapId: 'DEMO_MAP_ID',
-    clickableIcons: false, streetViewControl: false, mapTypeControl: true, fullscreenControl: false, gestureHandling: 'greedy' });
+    clickableIcons: true, streetViewControl: false, mapTypeControl: true, fullscreenControl: false, gestureHandling: 'greedy' });
   map.addListener('rightclick', e => dropPin([e.latLng.lat(), e.latLng.lng()]));
-  map.addListener('click', () => { if (sel) closeDetail(); });
+  map.addListener('click', e => { if (e.placeId) { e.stop(); openGooglePlace(e.placeId); return; } if (sel) closeDetail(); });
+  transit = new google.maps.TransitLayer(); if (U.transit === true) transit.setMap(map);
+  const tb = document.createElement('button'); tb.className = 'mapbtn' + (U.transit === true ? ' on' : ''); tb.textContent = 'Ⓜ Transit lines';
+  tb.onclick = () => { U.transit = U.transit !== true; transit.setMap(U.transit ? map : null); tb.classList.toggle('on', U.transit); save(); };
+  map.controls[google.maps.ControlPosition.TOP_LEFT].push(tb);
   drawMarkers(); render();
 };
 function mkEl(p, kind, label) {
@@ -171,7 +175,13 @@ function setHover(id, fromMap) {
   document.querySelectorAll('.card.hl').forEach(c => c.classList.remove('hl'));
   hover = id;
   if (id && markers[id]) { markers[id].content.classList.add('hl'); markers[id].zIndex = 2000; }
-  if (id && fromMap) document.querySelectorAll(`.card[data-id="${CSS.escape(id)}"]`).forEach(c => c.classList.add('hl'));
+  if (id && fromMap) {
+    const els = document.querySelectorAll(`#body .card[data-id="${CSS.escape(id)}"], #body [data-stop="${CSS.escape(id)}"], #body tr[data-open="${CSS.escape(id)}"]`);
+    els.forEach(c => c.classList.add('hl'));
+    if (els[0]) els[0].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    else if (U.tab === 'explore') { const want = U.saved[id] ? 'saved' : results.some(r => r.id === id) ? 'search' : null;
+      if (want && want !== U.ex) { U.ex = want; render(); setHover(id, true); return; } }
+  }
   if (!sel) { clearTimeout(setHover.t); if (!id) { clearLines(); return; } previewRoutes(id, true); setHover.t = setTimeout(() => previewRoutes(id), 250); }
 }
 /* hover preview: route lines + times on the marker label (cached after first fetch) */
@@ -410,6 +420,18 @@ async function openDetail(id) {
   await Promise.all(flatsOn().map(f => route(f.ll, p.ll)));
   if (sel === id) paint(p._details);
   if (p.src !== 'pin') { try { await placeDetails(p); } catch (e) {} if (sel === id) paint(p._details); }
+}
+async function openGooglePlace(gid) {
+  const id = 'G' + gid;
+  if (!P[id]) {
+    try {
+      const g = await gapi('https://places.googleapis.com/v1/places/' + gid, null, PFIELDS, 'GET');
+      P[id] = fromGoogle(g);
+    } catch (e) { return; }
+  }
+  if (!results.some(r => r.id === id)) results = [P[id], ...results];
+  drawMarkers(); if (U.tab === 'explore') { U.ex = 'search'; render(); }
+  openDetail(id);
 }
 function closeDetail() { sel = null; $('#detail').hidden = true; clearLines(); setHover(null); }
 function dropPin(ll) {
