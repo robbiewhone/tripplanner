@@ -13,7 +13,7 @@ let U = { flats: FLATS, active: 'all', tab: 'explore', ex: 'search', saved: {}, 
 try { Object.assign(U, JSON.parse(localStorage.getItem(LS)) || {}); } catch (e) {}
 DAYS.forEach(d => U.plan[d] = U.plan[d] || []);
 if (!DAYS.includes(U.day)) U.day = DAYS[0];
-if (U.ex === 'guide') U.ex = 'search';
+if (U.tab === 'stays') U.tab = 'explore';
 const save = () => { try { localStorage.setItem(LS, JSON.stringify(U)); } catch (e) {} };
 
 const P = {};                      // every known place by id
@@ -228,8 +228,6 @@ function setHover(id, fromMap) {
     const els = document.querySelectorAll(`#body .card[data-id="${CSS.escape(id)}"], #body [data-stop="${CSS.escape(id)}"], #body tr[data-open="${CSS.escape(id)}"]`);
     els.forEach(c => c.classList.add('hl'));
     if (els[0]) els[0].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    else if (U.tab === 'explore') { const want = U.saved[id] ? 'saved' : results.some(r => r.id === id) ? 'search' : null;
-      if (want && want !== U.ex) { U.ex = want; render(); setHover(id, true); return; } }
   }
   if (!sel) { clearTimeout(setHover.t); if (!id) { clearLines(); return; } previewRoutes(id, true); setHover.t = setTimeout(() => previewRoutes(id), 250); }
 }
@@ -279,12 +277,13 @@ function drawRoute(r, flat, best) {
 
 /* ---------- panel rendering ---------- */
 function render() {
-  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === U.tab));
+  document.querySelectorAll('.tabs button').forEach(b => { b.classList.toggle('on', b.dataset.tab === U.tab); if (b.dataset.tab === 'saved') b.textContent = 'Saved' + (Object.keys(U.saved).length ? ` (${Object.keys(U.saved).length})` : ''); });
+  $('#base').innerHTML = baseHtml();
   const B = $('#body');
-  B.innerHTML = U.tab === 'stays' ? staysHtml() : U.tab === 'explore' ? exploreHtml() : planHtml();
-  if (U.tab === 'stays') fillCompare();
+  B.innerHTML = U.tab === 'saved' ? savedHtml() : U.tab === 'explore' ? exploreHtml() : planHtml();
+  if (U.tab === 'saved') fillCompare();
   if (U.tab === 'plan') fillLegs();
-  if (U.tab === 'explore') fillTimes();
+  if (U.tab !== 'plan') fillTimes();
   save();
 }
 document.querySelector('.tabs').addEventListener('click', e => { const t = e.target.dataset.tab; if (t) { U.tab = t; render(); } });
@@ -308,23 +307,27 @@ function cardHtml(p, extra = '') {
 }
 
 /* Stays */
-function staysHtml() {
-  const fl = [{ id: 'all', n: 'Compare all stays', sub: 'Show routes from every stay', c: '#17181c' }, ...U.flats];
+/* Base switcher: where times and routes are measured from */
+let addingBase = false;
+function baseHtml() {
+  const act = U.flats.find(f => f.id === U.active);
+  return `<div class="basebar"><span class="small muted">🏠 Times from</span>
+    ${U.flats.map(f => `<button class="bchip ${U.active === f.id ? 'on' : ''}" data-flat="${f.id}" title="${esc(f.sub || '')}"><span class="dot" style="background:${f.c}"></span>${esc(f.n)}</button>`).join('')}
+    ${U.flats.length > 1 ? `<button class="bchip ${U.active === 'all' ? 'on' : ''}" data-flat="all" title="Show times from every base">⇄ Compare</button>` : ''}
+    <button class="bchip add" id="addbase" title="Add a hotel, flat, home or work">＋</button></div>
+  ${act && (act.link || U.flats.length > 1) ? `<div class="basemeta small muted">${esc(act.sub || '')}${act.link ? ` · <a href="${esc(act.link)}" target="_blank">Listing ↗</a>` : ''}${U.flats.length > 1 ? ` · <a href="#" data-delflat="${act.id}">Remove</a>` : ''}</div>` : ''}
+  ${addingBase ? `<form id="bform" class="row" style="margin-top:8px"><input id="flatq" type="search" placeholder="Hotel, address or postcode, any city" class="grow" autofocus><button class="btn dark" id="flatgo">Add</button></form>
+    <div class="small muted" style="margin-top:4px">Or right-click the map to drop a pin, then “Use as a base”.</div>` : ''}`;
+}
+function savedHtml() {
   const saved = Object.keys(U.saved);
-  return `<h3>Where are you staying?</h3>
-  ${fl.map(f => `<div class="flat ${U.active === f.id ? 'on' : ''}" data-flat="${f.id}"><span class="dot" style="background:${f.c}"></span>
-    <div class="grow"><b>${esc(f.n)}</b><div class="small muted">${esc(f.sub || '')}</div></div>
-    ${f.link ? `<a class="btn sm" href="${esc(f.link)}" target="_blank" onclick="event.stopPropagation()">Listing</a>` : ''}
-    ${f.id !== 'all' && !['f1','f2'].includes(f.id) ? `<button class="btn sm" data-delflat="${f.id}">✕</button>` : ''}</div>`).join('')}
-  <details><summary>+ Add a stay to compare</summary>
-    <div class="row"><input id="flatq" type="search" placeholder="Address or hotel name, any city" class="grow"><button class="btn dark" id="flatgo">Add</button></div>
-    <p class="small muted">Tip: right-click the map to drop a pin, then "Use as a stay".</p></details>
-  <h3>Door-to-door by public transport</h3>
-  ${saved.length ? `<table class="cmp"><thead><tr><th>Saved place</th>${U.flats.map(f => `<th><span class="dot" style="display:inline-block;background:${f.c}"></span> ${esc(f.n)}</th>`).join('')}</tr></thead>
+  if (!saved.length) return '<div class="empty">Nothing saved yet. Tap ☆ on any place in Explore or on the map.</div>';
+  const cmp = U.flats.length > 1 ? `<details class="cmpbox" ${U.active === 'all' ? 'open' : ''}><summary><b>Compare bases</b> · door-to-door by public transport</summary>
+   <table class="cmp"><thead><tr><th>Place</th>${U.flats.map(f => `<th><span class="dot" style="display:inline-block;background:${f.c}"></span> ${esc(f.n)}</th>`).join('')}</tr></thead>
    <tbody>${saved.map(id => `<tr data-open="${esc(id)}"><td>${esc(P[id]?.n)}</td>${U.flats.map(f => `<td data-c="${f.id}|${esc(id)}">…</td>`).join('')}</tr>`).join('')}</tbody>
    <tfoot><tr><td><b>Average</b></td>${U.flats.map(f => `<td data-avg="${f.id}">…</td>`).join('')}</tr></tfoot></table>
-   <p class="small muted">Green = fastest. Times are Google transit times (walking if quicker).</p>`
-   : `<div class="empty">Save places with ☆ in Explore and they'll be compared here.</div>`}`;
+   <p class="small muted">Green = fastest base for each place.</p></details>` : '';
+  return cmp + `<h3>${saved.length} saved place${saved.length === 1 ? '' : 's'}</h3>` + saved.map(id => cardHtml(P[id])).join('');
 }
 async function fillCompare() {
   const ids = Object.keys(U.saved); const tot = {};
@@ -333,7 +336,7 @@ async function fillCompare() {
   let i = 0;
   const worker = async () => { while (i < jobs.length) { const [f, id] = jobs[i++]; const r = await route(f.ll, P[id].ll); const td = document.querySelector(`td[data-c="${f.id}|${CSS.escape(id)}"]`); if (td) td.textContent = r ? fmtMin(r.mins) : '—'; tot[f.id] = (tot[f.id] || []); if (r) tot[f.id].push(r.mins); } };
   await Promise.all([worker(), worker(), worker()]);
-  if (U.tab !== 'stays') return;
+  if (U.tab !== 'saved') return;
   for (const id of ids) { const ms = U.flats.map(f => cachedRoute(f.ll, P[id].ll)?.mins ?? 1e9); const best = Math.min(...ms);
     U.flats.forEach((f, k) => { const td = document.querySelector(`td[data-c="${f.id}|${CSS.escape(id)}"]`); if (td) td.classList.toggle('best', ms[k] === best && U.flats.length > 1); }); }
   const avgs = U.flats.map(f => tot[f.id]?.length ? Math.round(tot[f.id].reduce((a, b) => a + b, 0) / tot[f.id].length) : null);
@@ -346,18 +349,14 @@ function selectFlat(id) { U.active = id; drawMarkers(); render(); if (sel) openD
 const IDEAS = ['Aperitivo', 'Cocktail bars', 'Gay bars', 'Clubs', 'Vintage shops', 'Streetwear', 'Pizza', 'Trattoria', 'Coffee', 'Brunch', 'Museums', 'Christmas markets'];
 let filt = { openNow: false, minRating: 0, sort: 'relevance' };
 function exploreHtml() {
-  const tabs = [['search', 'Search' + (results.length ? ` (${results.length})` : '')], ['saved', `Saved (${Object.keys(U.saved).length})`]];
   let list = '';
-  if (U.ex === 'search') {
+  {
     let r = results.filter(p => !filt.minRating || (p.rating || 0) >= filt.minRating);
     const ref = flatsOn()[0]?.ll || [map?.getCenter().lat(), map?.getCenter().lng()];
     if (filt.sort === 'rating') r = [...r].sort((a, b) => (b.rating || 0) - (a.rating || 0));
     if (filt.sort === 'distance') r = [...r].sort((a, b) => km(ref, a.ll) - km(ref, b.ll));
     if (filt.sort === 'time') r = [...r].sort((a, b) => bestMins(a) - bestMins(b));
     list = r.length ? r.map(p => cardHtml(p)).join('') : `<div class="empty">${lastQuery ? 'No results for “' + esc(lastQuery) + '” in ' + esc(U.area.name) + '. Try a wider area.' : 'Pick an area above, then search for anything: a bar, a shop, a market…'}</div>`;
-  } else {
-    const s = Object.keys(U.saved);
-    list = s.length ? s.map(id => cardHtml(P[id])).join('') : '<div class="empty">Nothing saved yet. Tap ☆ on any place.</div>';
   }
   return `<form id="aform" class="area"><span class="pinico">📍</span><input id="aq" type="search" placeholder="City, town, region or postcode" value="${esc(U.area.name)}" class="grow" onfocus="this.select()">
     <button type="button" class="btn sm" data-area="view" title="Search only what's on the map">Map view</button></form>
@@ -366,13 +365,12 @@ function exploreHtml() {
   <div class="chips">${IDEAS.map(x => `<span class="chip" data-idea="${x}">${x}</span>`).join('')}</div>
   <div class="row small"><label class="row" style="gap:5px"><input type="checkbox" id="fopen" ${filt.openNow ? 'checked' : ''}> Open now</label>
     <select id="frate" style="width:auto"><option value="0">Any rating</option><option value="4" ${filt.minRating == 4 ? 'selected' : ''}>4.0+</option><option value="4.5" ${filt.minRating == 4.5 ? 'selected' : ''}>4.5+</option></select>
-    <select id="fsort" style="width:auto"><option value="relevance">Best match</option><option value="rating" ${filt.sort === 'rating' ? 'selected' : ''}>Top rated</option><option value="time" ${filt.sort === 'time' ? 'selected' : ''}>Quickest from stay</option></select></div>
-  <div class="seg">${tabs.map(([k, n]) => `<button data-ex="${k}" class="${U.ex === k ? 'on' : ''}">${n}</button>`).join('')}</div>
-  ${list}
+    <select id="fsort" style="width:auto"><option value="relevance">Best match</option><option value="rating" ${filt.sort === 'rating' ? 'selected' : ''}>Top rated</option><option value="time" ${filt.sort === 'time' ? 'selected' : ''}>Quickest from base</option></select></div>
+  ${results.length ? `<h3>${results.length} results</h3>` : ''}${list}
   <p class="small muted" style="margin-top:14px">Right-click (or long-press) the map to drop a pin anywhere.</p>`;
 }
 async function doSearch(q) {
-  if (!q) return; lastQuery = q; U.ex = 'search'; render(); toast('Searching…', 1200);
+  if (!q) return; lastQuery = q; U.tab = 'explore'; render(); toast('Searching…', 1200);
   try {
     results = await searchPlaces(q, { openNow: filt.openNow, minRating: filt.minRating || undefined });
     results.forEach(p => P[p.id] = Object.assign(P[p.id] || {}, p));
@@ -478,7 +476,7 @@ async function openDetail(id) {
     ${det?.regularOpeningHours?.weekdayDescriptions ? `<details><summary>Opening hours</summary><div class="small">${det.regularOpeningHours.weekdayDescriptions.map(esc).join('<br>')}</div></details>` : ''}
     ${!revs.length && p.gid && !det?._noRev ? `<button class="btn" id="loadrev" style="margin-top:12px">Show Google reviews</button>` : ''}
     ${revs.length ? `<h3>Google reviews</h3>${revs.map(r => `<div class="rev"><div class="a">${r.authorAttribution?.uri ? `<a href="${esc(r.authorAttribution.uri)}" target="_blank">${esc(r.authorAttribution.displayName)}</a>` : esc(r.authorAttribution?.displayName || '')} · ${'★'.repeat(r.rating || 0)} · ${esc(r.relativePublishTimeDescription || '')}</div>${esc(r.text?.text || r.originalText?.text || '')}</div>`).join('')}` : ''}
-    ${p.src === 'pin' ? `<button class="btn" id="asflat">Use as a stay</button>` : ''}
+    ${p.src === 'pin' ? `<button class="btn" id="asflat">Use as a base</button>` : ''}
     </div>`;
     clearLines(); rs.forEach((r, k) => drawRoute(r, fl[k], r && r.mins === best));
   };
@@ -500,7 +498,7 @@ async function openGooglePlace(gid, session) {
     } catch (e) { return; }
   }
   if (!results.some(r => r.id === id)) results = [P[id], ...results];
-  drawMarkers(); if (U.tab === 'explore') { U.ex = 'search'; render(); }
+  drawMarkers(); if (U.tab === 'explore') render();
   openDetail(id);
 }
 function closeDetail() { sel = null; $('#detail').hidden = true; clearLines(); setHover(null); }
@@ -514,8 +512,8 @@ document.addEventListener('click', async e => {
   const t = e.target;
   const s = t.closest('[data-save]'); if (s) { e.stopPropagation(); toggleSave(s.dataset.save); return; }
   if (t.closest('#dx')) { closeDetail(); return; }
-  if (t.id === 'asflat' && sel) { const p = P[sel]; const name = prompt('Name this stay', 'New stay'); if (!name) return;
-    U.flats.push({ id: 'f' + Date.now(), n: name, sub: p.d, ll: p.ll, c: ['#059669','#d97706','#7c3aed','#0891b2'][U.flats.length % 4] }); save(); closeDetail(); drawMarkers(); U.tab = 'stays'; render(); return; }
+  if (t.id === 'asflat' && sel) { const p = P[sel]; const name = prompt('Name this base', 'New base'); if (!name) return;
+    U.flats.push({ id: 'f' + Date.now(), n: name, sub: p.d, ll: p.ll, c: ['#059669','#d97706','#7c3aed','#0891b2'][U.flats.length % 4] }); U.active = U.flats[U.flats.length - 1].id; save(); closeDetail(); drawMarkers(); render(); toast('Added ' + name + ' as a base'); return; }
   const add = t.closest('[data-add]'); if (add) { addToDay(add.dataset.add); return; }
   const rm = t.closest('[data-rm]'); if (rm) { U.plan[U.day] = U.plan[U.day].filter(x => x !== rm.dataset.rm); render(); return; }
   const up = t.closest('[data-up]'); if (up) { const i = +up.dataset.up, a = U.plan[U.day]; if (i > 0) [a[i - 1], a[i]] = [a[i], a[i - 1]]; render(); return; }
@@ -526,17 +524,21 @@ document.addEventListener('click', async e => {
       p._details = { ...(p._details || {}), reviews: j.reviews || [], _noRev: !(j.reviews || []).length }; keepDetails(p.gid, p._details); } catch (e) {}
     openDetail(sel); return; }
   const day = t.closest('[data-day]'); if (day) { U.day = day.dataset.day; render(); return; }
-  const ex = t.closest('[data-ex]'); if (ex) { U.ex = ex.dataset.ex; render(); return; }
+  if (t.id === 'addbase') { addingBase = !addingBase; render(); return; }
   const idea = t.closest('[data-idea]'); if (idea) { doSearch(idea.dataset.idea); return; }
-  const del = t.closest('[data-delflat]'); if (del) { e.stopPropagation(); U.flats = U.flats.filter(f => f.id !== del.dataset.delflat); if (U.active === del.dataset.delflat) U.active = 'all'; drawMarkers(); render(); return; }
+  const del = t.closest('[data-delflat]'); if (del) { e.preventDefault(); e.stopPropagation(); U.flats = U.flats.filter(f => f.id !== del.dataset.delflat); if (U.active === del.dataset.delflat) U.active = 'all'; drawMarkers(); render(); return; }
   const fl = t.closest('[data-flat]'); if (fl && !t.closest('a')) { selectFlat(fl.dataset.flat); return; }
-  if (t.id === 'flatgo') { const q = $('#flatq').value.trim(); if (!q) return;
-    try { const r = (await searchPlaces(q, { anywhere: true }))[0]; if (!r) return toast('Couldn’t find that address');
-      U.flats.push({ id: 'f' + Date.now(), n: r.n, sub: r.addr, ll: r.ll, c: ['#059669','#d97706','#7c3aed','#0891b2'][U.flats.length % 4] }); drawMarkers(); render(); toast('Added ' + r.n); } catch (e) {} return; }
   const op = t.closest('[data-open]'); if (op) { openDetail(op.dataset.open); return; }
   const card = t.closest('.card[data-id]'); if (card && !t.closest('button,a')) { openDetail(card.dataset.id); }
 });
-document.addEventListener('submit', e => { if (e.target.id === 'sform') { e.preventDefault(); doSearch($('#q').value.trim()); } if (e.target.id === 'aform') { e.preventDefault(); const v = $('#aq').value.trim(); if (v) setArea(v); } });
+async function addBase() {
+  const q = $('#flatq')?.value.trim(); if (!q) return;
+  try { const r = (await searchPlaces(q, { anywhere: true }))[0]; if (!r) return toast('Couldn’t find that address');
+    const id = 'f' + Date.now();
+    U.flats.push({ id, n: r.n, sub: r.addr, ll: r.ll, c: ['#059669','#d97706','#7c3aed','#0891b2'][U.flats.length % 4] });
+    U.active = id; addingBase = false; drawMarkers(); render(); toast('Added ' + r.n + ' as a base'); } catch (e) {}
+}
+document.addEventListener('submit', e => { if (e.target.id === 'bform') { e.preventDefault(); addBase(); return; } if (e.target.id === 'sform') { e.preventDefault(); doSearch($('#q').value.trim()); } if (e.target.id === 'aform') { e.preventDefault(); const v = $('#aq').value.trim(); if (v) setArea(v); } });
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'fopen') { filt.openNow = t.checked; if (lastQuery) doSearch(lastQuery); }
