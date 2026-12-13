@@ -9,10 +9,11 @@ const DAYS = (() => { const out = []; let d = new Date(CONFIG.TRIP.from + 'T12:0
 const dayLabel = k => { const d = new Date(k + 'T12:00:00'); return [d.toLocaleDateString('en-GB',{weekday:'short'}), d.getDate() + ' ' + d.toLocaleDateString('en-GB',{month:'short'})]; };
 
 /* ---------- state ---------- */
-let U = { flats: FLATS, active: 'all', tab: 'explore', ex: 'guide', saved: {}, plan: {}, day: DAYS[0], showGuide: true };
+let U = { flats: FLATS, active: 'all', tab: 'explore', ex: 'search', saved: {}, plan: {}, day: DAYS[0], showGuide: true };
 try { Object.assign(U, JSON.parse(localStorage.getItem(LS)) || {}); } catch (e) {}
 DAYS.forEach(d => U.plan[d] = U.plan[d] || []);
 if (!DAYS.includes(U.day)) U.day = DAYS[0];
+if (U.ex === 'guide') U.ex = 'search';
 const save = () => { try { localStorage.setItem(LS, JSON.stringify(U)); } catch (e) {} };
 
 const P = {};                      // every known place by id
@@ -163,7 +164,6 @@ function drawMarkers() {
   if (sel && P[sel] && !markers[sel]) add(P[sel], U.saved[sel] ? 'saved' : 'res', '•', 900);
   Object.keys(U.saved).forEach(id => P[id] && add(P[id], 'saved', '', 800));
   results.forEach((p, i) => add(p, 'res', i + 1, 700));
-  if (U.showGuide) GUIDE.forEach(g => add(P[g.id], 'guide', '', 100));
   U.flats.forEach(f => markers[f.id].content.classList.toggle('dim', U.active !== 'all' && U.active !== f.id));
 }
 function setHover(id, fromMap) {
@@ -272,7 +272,7 @@ function selectFlat(id) { U.active = id; drawMarkers(); render(); if (sel) openD
 const IDEAS = ['Aperitivo', 'Cocktail bars', 'Gay bars', 'Clubs', 'Vintage shops', 'Streetwear', 'Pizza', 'Trattoria', 'Coffee', 'Brunch', 'Museums', 'Christmas markets'];
 let filt = { openNow: false, minRating: 0, sort: 'relevance' };
 function exploreHtml() {
-  const tabs = [['search', 'Search' + (results.length ? ` (${results.length})` : '')], ['guide', 'Our guide'], ['saved', `Saved (${Object.keys(U.saved).length})`]];
+  const tabs = [['search', 'Search' + (results.length ? ` (${results.length})` : '')], ['saved', `Saved (${Object.keys(U.saved).length})`]];
   let list = '';
   if (U.ex === 'search') {
     let r = results.filter(p => !filt.minRating || (p.rating || 0) >= filt.minRating);
@@ -280,9 +280,6 @@ function exploreHtml() {
     if (filt.sort === 'rating') r = [...r].sort((a, b) => (b.rating || 0) - (a.rating || 0));
     if (filt.sort === 'distance') r = [...r].sort((a, b) => km(ref, a.ll) - km(ref, b.ll));
     list = r.length ? r.map(p => cardHtml(p)).join('') : `<div class="empty">${lastQuery ? 'No results for “' + esc(lastQuery) + '”.' : 'Search anywhere: a bar, a shop, “Lake Como”, “San Siro”… Results are near where the map is looking.'}</div>`;
-  } else if (U.ex === 'guide') {
-    list = Object.entries(CATS).map(([k, [n, c]]) => { const g = GUIDE.filter(x => x.c === k); return g.length ? `<h3><span class="dot" style="display:inline-block;background:${c}"></span> ${n}</h3>` + g.map(x => cardHtml(P[x.id])).join('') : ''; }).join('')
-      + `<label class="small muted row" style="margin-top:12px"><input type="checkbox" id="showguide" ${U.showGuide ? 'checked' : ''}> Show guide places on the map</label>`;
   } else {
     const s = Object.keys(U.saved);
     list = s.length ? s.map(id => cardHtml(P[id])).join('') : '<div class="empty">Nothing saved yet. Tap ☆ on any place.</div>';
