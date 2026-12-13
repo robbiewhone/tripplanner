@@ -87,3 +87,8 @@ details summary{cursor:pointer;color:#555;font-size:13px;margin:10px 0}
 
 .mapbtn{margin:10px 0 0 10px;background:#fff;border:0;border-radius:8px;padding:9px 12px;font-weight:600;box-shadow:0 1px 4px #0004;cursor:pointer;color:#555}
 .mapbtn.on{color:#17181c;box-shadow:inset 0 -3px 0 #2563eb,0 1px 4px #0004}
+
+.area{display:flex;gap:6px;align-items:center;background:#f6f6f3;border:1px solid #e6e6e2;border-radius:11px;padding:4px 4px 4px 10px}
+.area input{border:0;background:none;padding:6px 2px;font-weight:600}
+.area input:focus{outline:none}
+.chip.sm{padding:3px 9px;font-size:12px}

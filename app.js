@@ -48,10 +48,37 @@ function fromGoogle(g) {
     addr: g.formattedAddress, rating: g.rating, count: g.userRatingCount, price: g.priceLevel, type: g.primaryTypeDisplayName?.text,
     open: g.currentOpeningHours?.openNow, photo: g.photos?.[0]?.name, uri: g.googleMapsUri, d: g.editorialSummary?.text || '' };
 }
+/* Search area: results are restricted to this rectangle (a city, town, region or postcode, or the current map view) */
+const MILAN = { name: 'Milan', vp: { low: { latitude: 45.386, longitude: 9.04 }, high: { latitude: 45.536, longitude: 9.278 } } };
+if (!U.area) U.area = MILAN;
+const AREA_CHIPS = ['Milan', 'Como', 'Bergamo', 'Monza'];
+function areaRect() {
+  if (U.area.view && map?.getBounds()) { const b = map.getBounds(), sw = b.getSouthWest(), ne = b.getNorthEast();
+    return { low: { latitude: sw.lat(), longitude: sw.lng() }, high: { latitude: ne.lat(), longitude: ne.lng() } }; }
+  return U.area.vp;
+}
+async function setArea(q) {
+  if (q === 'view') { U.area = { name: 'This map view', view: true }; save(); render(); if (lastQuery) doSearch(lastQuery); return; }
+  if (q.toLowerCase() === 'milan') { U.area = MILAN; }
+  else {
+    try {
+      const j = await gapi('https://places.googleapis.com/v1/places:searchText', { textQuery: q, maxResultCount: 1 }, 'places.displayName,places.viewport,places.location,places.types');
+      const g = j.places?.[0]; if (!g) return toast('Couldn’t find “' + q + '”');
+      const region = (g.types || []).some(t => /locality|postal_code|administrative_area|sublocality|neighborhood|country|colloquial_area|natural_feature/.test(t));
+      let vp = region ? g.viewport : null;
+      if (!vp) { const d = 0.03; vp = { low: { latitude: g.location.latitude - d, longitude: g.location.longitude - d }, high: { latitude: g.location.latitude + d, longitude: g.location.longitude + d } }; }
+      U.area = { name: region ? (g.displayName?.text || q) : q, vp };
+    } catch (e) { return; }
+  }
+  save();
+  if (map) map.fitBounds(new google.maps.LatLngBounds({ lat: U.area.vp.low.latitude, lng: U.area.vp.low.longitude }, { lat: U.area.vp.high.latitude, lng: U.area.vp.high.longitude }));
+  results = []; drawMarkers(); render(); toast('Searching in ' + U.area.name);
+  if (lastQuery) doSearch(lastQuery);
+}
 async function searchPlaces(q, opts = {}) {
-  const c = map.getCenter(), b = map.getBounds();
-  const radius = b ? Math.min(50000, Math.max(1500, km([c.lat(), c.lng()], [b.getNorthEast().lat(), b.getNorthEast().lng()]) * 1000)) : 8000;
-  const body = { textQuery: q, maxResultCount: 15, locationBias: { circle: { center: { latitude: c.lat(), longitude: c.lng() }, radius } } };
+  const body = { textQuery: q, maxResultCount: 15 };
+  if (opts.anywhere) { const c = map.getCenter(); body.locationBias = { circle: { center: { latitude: c.lat(), longitude: c.lng() }, radius: 20000 } }; }
+  else body.locationRestriction = { rectangle: areaRect() };
   if (opts.openNow) body.openNow = true;
   if (opts.minRating) body.minRating = opts.minRating;
   const j = await gapi('https://places.googleapis.com/v1/places:searchText', body, PFIELDS.split(',').map(f => 'places.' + f).join(','));
@@ -222,8 +249,22 @@ async function previewRoutes(id, cacheOnly) {
 function timesHtml(p) {
   const fl = flatsOn(); const rs = fl.map(f => cachedRoute(f.ll, p.ll)); if (rs.every(r => !r)) return '';
   const best = Math.min(...rs.map(r => r ? r.mins : 1e9));
-  return fl.map((f, k) => rs[k] ? `<span style="margin-right:8px;${rs[k].mins === best && fl.length > 1 ? 'color:#047857;font-weight:600' : ''}"><span class="dot" style="display:inline-block;width:8px;height:8px;background:${f.c}"></span> ${fmtMin(rs[k].mins)}</span>` : '').join('');
+  return (fl.length === 1 ? '🚇 ' : '') + fl.map((f, k) => rs[k] ? `<span style="margin-right:8px;${rs[k].mins === best && fl.length > 1 ? 'color:#047857;font-weight:600' : ''}"><span class="dot" style="display:inline-block;width:8px;height:8px;background:${f.c}"></span> ${fmtMin(rs[k].mins)}${fl.length === 1 ? ' from ' + esc(f.n) : ''}</span>` : '').join('');
 }
+/* work out transit times for the cards in the list (cached, 3 at a time) */
+let timesRun = 0;
+async function fillTimes() {
+  const run = ++timesRun, fl = flatsOn();
+  const ids = [...document.querySelectorAll('#body .card[data-id]')].map(c => c.dataset.id).slice(0, 20);
+  const jobs = []; ids.forEach(id => fl.forEach(f => { if (P[id] && !cachedRoute(f.ll, P[id].ll)) jobs.push([f, id]); }));
+  const paint = id => document.querySelectorAll(`#body .card[data-id="${CSS.escape(id)}"]`).forEach(c => { c.querySelector('.times').innerHTML = timesHtml(P[id]); const m = c.querySelectorAll('.m')[1]; if (m) m.innerHTML = m.innerHTML.replace(/ · [\d.,]+ k?m from .*$/, ''); });
+  ids.forEach(paint);
+  let i = 0;
+  const worker = async () => { while (i < jobs.length && run === timesRun) { const [f, id] = jobs[i++]; await route(f.ll, P[id].ll); if (run === timesRun) paint(id); } };
+  await Promise.all([worker(), worker(), worker()]);
+  if (run === timesRun && filt.sort === 'time' && U.tab === 'explore' && jobs.length) render();
+}
+const bestMins = p => Math.min(...flatsOn().map(f => cachedRoute(f.ll, p.ll)?.mins ?? 1e9));
 function clearLines() { lines.forEach(l => l.setMap(null)); lines = []; }
 function drawRoute(r, flat, best) {
   if (!r) return;
@@ -243,6 +284,7 @@ function render() {
   B.innerHTML = U.tab === 'stays' ? staysHtml() : U.tab === 'explore' ? exploreHtml() : planHtml();
   if (U.tab === 'stays') fillCompare();
   if (U.tab === 'plan') fillLegs();
+  if (U.tab === 'explore') fillTimes();
   save();
 }
 document.querySelector('.tabs').addEventListener('click', e => { const t = e.target.dataset.tab; if (t) { U.tab = t; render(); } });
@@ -261,7 +303,7 @@ function cardHtml(p, extra = '') {
   const meta = [p.rating ? `<span class="star">★</span> ${p.rating}${p.count ? ` (${p.count.toLocaleString()})` : ''}` : '', priceTxt(p.price), p.type || (p.src === 'guide' ? cn : ''),
     p.open === true ? '<span style="color:#047857">Open</span>' : p.open === false ? '<span style="color:#b91c1c">Closed</span>' : ''].filter(Boolean).join(' · ');
   return `<div class="card" data-id="${esc(p.id)}" draggable="${U.tab === 'plan'}">${img}<div class="grow"><div class="t">${esc(p.n)}</div>
-    <div class="m">${meta}</div><div class="m">${esc((p.d || p.addr || '').slice(0, 90))}${(p.d || p.addr || '').length > 90 ? '…' : ''}${d ? ` · ${d} from ${esc(near.n)}` : ''}</div><div class="m times">${timesHtml(p)}</div>${extra}</div>
+    <div class="m">${meta}</div><div class="m">${esc((p.d || p.addr || '').slice(0, 90))}${(p.d || p.addr || '').length > 90 ? '…' : ''}${d && !timesHtml(p) ? ` · ${d} from ${esc(near.n)}` : ''}</div><div class="m times">${timesHtml(p)}</div>${extra}</div>
     <button class="savebtn ${isSaved(p.id) ? 'on' : ''}" data-save="${esc(p.id)}" title="Save">${isSaved(p.id) ? '★' : '☆'}</button></div>`;
 }
 
@@ -311,16 +353,20 @@ function exploreHtml() {
     const ref = flatsOn()[0]?.ll || [map?.getCenter().lat(), map?.getCenter().lng()];
     if (filt.sort === 'rating') r = [...r].sort((a, b) => (b.rating || 0) - (a.rating || 0));
     if (filt.sort === 'distance') r = [...r].sort((a, b) => km(ref, a.ll) - km(ref, b.ll));
-    list = r.length ? r.map(p => cardHtml(p)).join('') : `<div class="empty">${lastQuery ? 'No results for “' + esc(lastQuery) + '”.' : 'Search anywhere: a bar, a shop, “Lake Como”, “San Siro”… Results are near where the map is looking.'}</div>`;
+    if (filt.sort === 'time') r = [...r].sort((a, b) => bestMins(a) - bestMins(b));
+    list = r.length ? r.map(p => cardHtml(p)).join('') : `<div class="empty">${lastQuery ? 'No results for “' + esc(lastQuery) + '” in ' + esc(U.area.name) + '. Try a wider area.' : 'Pick an area above, then search for anything: a bar, a shop, a market…'}</div>`;
   } else {
     const s = Object.keys(U.saved);
     list = s.length ? s.map(id => cardHtml(P[id])).join('') : '<div class="empty">Nothing saved yet. Tap ☆ on any place.</div>';
   }
-  return `<form id="sform" class="row"><input id="q" type="search" placeholder="Search places anywhere…" value="${esc(lastQuery)}" class="grow"><button class="btn dark">Search</button></form>
+  return `<form id="aform" class="area"><span class="pinico">📍</span><input id="aq" type="search" placeholder="City, town, region or postcode" value="${esc(U.area.name)}" class="grow" onfocus="this.select()">
+    <button type="button" class="btn sm" data-area="view" title="Search only what's on the map">Map view</button></form>
+  <div class="chips" style="margin:6px 0 10px">${AREA_CHIPS.map(a => `<span class="chip sm ${U.area.name === a ? 'on' : ''}" data-area="${a}">${a}</span>`).join('')}</div>
+  <form id="sform" class="row"><input id="q" type="search" placeholder="Search in ${esc(U.area.name)}…" value="${esc(lastQuery)}" class="grow"><button class="btn dark">Search</button></form>
   <div class="chips">${IDEAS.map(x => `<span class="chip" data-idea="${x}">${x}</span>`).join('')}</div>
   <div class="row small"><label class="row" style="gap:5px"><input type="checkbox" id="fopen" ${filt.openNow ? 'checked' : ''}> Open now</label>
     <select id="frate" style="width:auto"><option value="0">Any rating</option><option value="4" ${filt.minRating == 4 ? 'selected' : ''}>4.0+</option><option value="4.5" ${filt.minRating == 4.5 ? 'selected' : ''}>4.5+</option></select>
-    <select id="fsort" style="width:auto"><option value="relevance">Best match</option><option value="rating" ${filt.sort === 'rating' ? 'selected' : ''}>Top rated</option><option value="distance" ${filt.sort === 'distance' ? 'selected' : ''}>Closest to stay</option></select></div>
+    <select id="fsort" style="width:auto"><option value="relevance">Best match</option><option value="rating" ${filt.sort === 'rating' ? 'selected' : ''}>Top rated</option><option value="time" ${filt.sort === 'time' ? 'selected' : ''}>Quickest from stay</option></select></div>
   <div class="seg">${tabs.map(([k, n]) => `<button data-ex="${k}" class="${U.ex === k ? 'on' : ''}">${n}</button>`).join('')}</div>
   ${list}
   <p class="small muted" style="margin-top:14px">Right-click (or long-press) the map to drop a pin anywhere.</p>`;
@@ -473,6 +519,7 @@ document.addEventListener('click', async e => {
   const add = t.closest('[data-add]'); if (add) { addToDay(add.dataset.add); return; }
   const rm = t.closest('[data-rm]'); if (rm) { U.plan[U.day] = U.plan[U.day].filter(x => x !== rm.dataset.rm); render(); return; }
   const up = t.closest('[data-up]'); if (up) { const i = +up.dataset.up, a = U.plan[U.day]; if (i > 0) [a[i - 1], a[i]] = [a[i], a[i - 1]]; render(); return; }
+  const ar = t.closest('[data-area]'); if (ar) { setArea(ar.dataset.area); return; }
   if (t.id === 'optim') { optimise(); return; }
   if (t.id === 'loadrev' && sel) { const p = P[sel]; t.disabled = true; t.textContent = 'Loading…';
     try { const j = await gapi('https://places.googleapis.com/v1/places/' + p.gid, null, 'reviews', 'GET');
@@ -484,12 +531,12 @@ document.addEventListener('click', async e => {
   const del = t.closest('[data-delflat]'); if (del) { e.stopPropagation(); U.flats = U.flats.filter(f => f.id !== del.dataset.delflat); if (U.active === del.dataset.delflat) U.active = 'all'; drawMarkers(); render(); return; }
   const fl = t.closest('[data-flat]'); if (fl && !t.closest('a')) { selectFlat(fl.dataset.flat); return; }
   if (t.id === 'flatgo') { const q = $('#flatq').value.trim(); if (!q) return;
-    try { const r = (await searchPlaces(q))[0]; if (!r) return toast('Couldn’t find that address');
+    try { const r = (await searchPlaces(q, { anywhere: true }))[0]; if (!r) return toast('Couldn’t find that address');
       U.flats.push({ id: 'f' + Date.now(), n: r.n, sub: r.addr, ll: r.ll, c: ['#059669','#d97706','#7c3aed','#0891b2'][U.flats.length % 4] }); drawMarkers(); render(); toast('Added ' + r.n); } catch (e) {} return; }
   const op = t.closest('[data-open]'); if (op) { openDetail(op.dataset.open); return; }
   const card = t.closest('.card[data-id]'); if (card && !t.closest('button,a')) { openDetail(card.dataset.id); }
 });
-document.addEventListener('submit', e => { if (e.target.id === 'sform') { e.preventDefault(); doSearch($('#q').value.trim()); } });
+document.addEventListener('submit', e => { if (e.target.id === 'sform') { e.preventDefault(); doSearch($('#q').value.trim()); } if (e.target.id === 'aform') { e.preventDefault(); const v = $('#aq').value.trim(); if (v) setArea(v); } });
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'fopen') { filt.openNow = t.checked; if (lastQuery) doSearch(lastQuery); }
