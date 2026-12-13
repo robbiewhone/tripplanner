@@ -137,11 +137,28 @@ const vIcon = v => /SUBWAY|METRO/.test(v) ? 'Ⓜ' : /TRAM|LIGHT/.test(v) ? '🚋
 
 /* ---------- map ---------- */
 let map, AM, transit, markers = {}, lines = [];
+/* HTML markers drawn with an OverlayView, so the map can use a custom JSON style */
+function makeHtmlMarker() {
+  return class extends google.maps.OverlayView {
+    constructor({ map, position, content, zIndex, title }) {
+      super(); this.position = new google.maps.LatLng(position); this.content = content; this._z = zIndex || 0;
+      content.style.position = 'absolute'; content.style.zIndex = this._z; if (title) content.title = '';
+      content.addEventListener('click', e => { e.stopPropagation(); this._click?.(); });
+      google.maps.OverlayView.preventMapHitsAndGesturesFrom(content);
+      this.setMap(map);
+    }
+    addEventListener(ev, fn) { if (ev === 'gmp-click') this._click = fn; }
+    setZ(z) { this._z = z; this.content.style.zIndex = z; }
+    onAdd() { this.getPanes().overlayMouseTarget.appendChild(this.content); }
+    draw() { const p = this.getProjection().fromLatLngToDivPixel(this.position); if (!p) return; this.content.style.left = p.x + 'px'; this.content.style.top = p.y + 'px'; }
+    onRemove() { this.content.remove(); }
+  };
+}
 window.initMap = async function () {
   const { Map } = await google.maps.importLibrary('maps');
-  ({ AdvancedMarkerElement: AM } = await google.maps.importLibrary('marker'));
   await google.maps.importLibrary('geometry');
-  map = new Map($('#map'), { center: { lat: CONFIG.START.lat, lng: CONFIG.START.lng }, zoom: CONFIG.START.zoom, mapId: 'DEMO_MAP_ID',
+  AM = makeHtmlMarker();
+  map = new Map($('#map'), { center: { lat: CONFIG.START.lat, lng: CONFIG.START.lng }, zoom: CONFIG.START.zoom, styles: window.MAP_STYLE || [],
     clickableIcons: true, streetViewControl: false, mapTypeControl: true, fullscreenControl: false, gestureHandling: 'greedy' });
   map.addListener('rightclick', e => dropPin([e.latLng.lat(), e.latLng.lng()]));
   map.addListener('click', e => { if (e.placeId) { e.stop(); openGooglePlace(e.placeId); return; } if (sel) closeDetail(); });
@@ -162,7 +179,7 @@ function mkEl(p, kind, label) {
 }
 function drawMarkers() {
   if (!map) return;
-  Object.values(markers).forEach(m => m.map = null); markers = {};
+  Object.values(markers).forEach(m => m.setMap(null)); markers = {};
   const add = (p, kind, label, z) => {
     if (markers[p.id]) return;
     const m = new AM({ map, position: { lat: p.ll[0], lng: p.ll[1] }, content: mkEl(p, kind, label), zIndex: z, title: p.n });
@@ -179,7 +196,7 @@ function setHover(id, fromMap) {
   if (hover && markers[hover]) markers[hover].content.classList.remove('hl');
   document.querySelectorAll('.card.hl').forEach(c => c.classList.remove('hl'));
   hover = id;
-  if (id && markers[id]) { markers[id].content.classList.add('hl'); markers[id].zIndex = 2000; }
+  if (id && markers[id]) { markers[id].content.classList.add('hl'); markers[id].setZ(2000); }
   if (id && fromMap) {
     const els = document.querySelectorAll(`#body .card[data-id="${CSS.escape(id)}"], #body [data-stop="${CSS.escape(id)}"], #body tr[data-open="${CSS.escape(id)}"]`);
     els.forEach(c => c.classList.add('hl'));
