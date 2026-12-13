@@ -57,8 +57,13 @@ async function searchPlaces(q, opts = {}) {
   const j = await gapi('https://places.googleapis.com/v1/places:searchText', body, PFIELDS.split(',').map(f => 'places.' + f).join(','));
   return (j.places || []).map(fromGoogle);
 }
+const DC = JSON.parse(localStorage.getItem(LS + '-details') || '{}');
+const DFIELDS = 'rating,userRatingCount,priceLevel,primaryTypeDisplayName,currentOpeningHours,regularOpeningHours.weekdayDescriptions,photos,googleMapsUri,websiteUri,editorialSummary,formattedAddress';
+function keepDetails(gid, j) { DC[gid] = { ...j, _t: Date.now() }; const ks = Object.keys(DC); if (ks.length > 300) delete DC[ks[0]]; try { localStorage.setItem(LS + '-details', JSON.stringify(DC)); } catch (e) {} }
+const freshDC = gid => DC[gid] && Date.now() - DC[gid]._t < 3 * 864e5 ? DC[gid] : null;
 async function placeDetails(p) {
   if (p._details) return p._details;
+  if (p.gid && freshDC(p.gid)) return p._details = freshDC(p.gid);
   if (!p.gid) { // guide place: find it on Google once
     const cached = U.saved[p.id]?.gid;
     if (cached) p.gid = cached;
@@ -69,8 +74,8 @@ async function placeDetails(p) {
       p.gid = g.id;
     }
   }
-  const j = await gapi('https://places.googleapis.com/v1/places/' + p.gid, null,
-    'rating,userRatingCount,priceLevel,primaryTypeDisplayName,currentOpeningHours,regularOpeningHours.weekdayDescriptions,photos,googleMapsUri,websiteUri,reviews,editorialSummary,formattedAddress', 'GET');
+  const j = await gapi('https://places.googleapis.com/v1/places/' + p.gid, null, DFIELDS, 'GET');
+  keepDetails(p.gid, j);
   Object.assign(p, { rating: j.rating, count: j.userRatingCount, price: j.priceLevel, type: p.type || j.primaryTypeDisplayName?.text,
     open: j.currentOpeningHours?.openNow, photo: p.photo || j.photos?.[0]?.name, uri: j.googleMapsUri, addr: p.addr || j.formattedAddress });
   if (U.saved[p.id]) { Object.assign(U.saved[p.id], slim(p)); save(); }
@@ -407,6 +412,7 @@ async function openDetail(id) {
       ${r ? `<div class="small muted" style="margin-top:5px">${r.steps.filter(s => s.m === 'T').map(s => `${esc(s.l)}: ${esc(s.from)} → ${esc(s.to)}${s.stops ? ` (${s.stops} stops)` : ''}`).join('<br>')}</div>` : ''}
       <a class="small" target="_blank" href="${gmapsDir(f.ll, p.ll)}">Directions in Google Maps ↗</a></div>`; }).join('')}
     ${det?.regularOpeningHours?.weekdayDescriptions ? `<details><summary>Opening hours</summary><div class="small">${det.regularOpeningHours.weekdayDescriptions.map(esc).join('<br>')}</div></details>` : ''}
+    ${!revs.length && p.gid && !det?._noRev ? `<button class="btn" id="loadrev" style="margin-top:12px">Show Google reviews</button>` : ''}
     ${revs.length ? `<h3>Google reviews</h3>${revs.map(r => `<div class="rev"><div class="a">${r.authorAttribution?.uri ? `<a href="${esc(r.authorAttribution.uri)}" target="_blank">${esc(r.authorAttribution.displayName)}</a>` : esc(r.authorAttribution?.displayName || '')} · ${'★'.repeat(r.rating || 0)} · ${esc(r.relativePublishTimeDescription || '')}</div>${esc(r.text?.text || r.originalText?.text || '')}</div>`).join('')}` : ''}
     ${p.src === 'pin' ? `<button class="btn" id="asflat">Use as a stay</button>` : ''}
     </div>`;
@@ -425,8 +431,9 @@ async function openGooglePlace(gid) {
   const id = 'G' + gid;
   if (!P[id]) {
     try {
-      const g = await gapi('https://places.googleapis.com/v1/places/' + gid, null, PFIELDS, 'GET');
-      P[id] = fromGoogle(g);
+      const g = freshDC(gid)?.location ? freshDC(gid) : await gapi('https://places.googleapis.com/v1/places/' + gid, null, 'id,displayName,location,' + DFIELDS, 'GET');
+      keepDetails(gid, g);
+      P[id] = fromGoogle(g); P[id]._details = g; P[id].open = g.currentOpeningHours?.openNow;
     } catch (e) { return; }
   }
   if (!results.some(r => r.id === id)) results = [P[id], ...results];
@@ -450,6 +457,10 @@ document.addEventListener('click', async e => {
   const rm = t.closest('[data-rm]'); if (rm) { U.plan[U.day] = U.plan[U.day].filter(x => x !== rm.dataset.rm); render(); return; }
   const up = t.closest('[data-up]'); if (up) { const i = +up.dataset.up, a = U.plan[U.day]; if (i > 0) [a[i - 1], a[i]] = [a[i], a[i - 1]]; render(); return; }
   if (t.id === 'optim') { optimise(); return; }
+  if (t.id === 'loadrev' && sel) { const p = P[sel]; t.disabled = true; t.textContent = 'Loading…';
+    try { const j = await gapi('https://places.googleapis.com/v1/places/' + p.gid, null, 'reviews', 'GET');
+      p._details = { ...(p._details || {}), reviews: j.reviews || [], _noRev: !(j.reviews || []).length }; keepDetails(p.gid, p._details); } catch (e) {}
+    openDetail(sel); return; }
   const day = t.closest('[data-day]'); if (day) { U.day = day.dataset.day; render(); return; }
   const ex = t.closest('[data-ex]'); if (ex) { U.ex = ex.dataset.ex; render(); return; }
   const idea = t.closest('[data-idea]'); if (idea) { doSearch(idea.dataset.idea); return; }
