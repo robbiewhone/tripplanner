@@ -378,7 +378,8 @@ async function doSearch(q) {
     results.forEach(p => P[p.id] = Object.assign(P[p.id] || {}, p));
     results = results.map(p => P[p.id]);
     drawMarkers(); render();
-    if (results.length) { const b = new google.maps.LatLngBounds(); results.forEach(p => b.extend({ lat: p.ll[0], lng: p.ll[1] })); if (results.length > 1) map.fitBounds(b, { left: 20, right: 20, top: 40, bottom: 40 }); else map.panTo(b.getCenter()); }
+    if (results.length) { const b = new google.maps.LatLngBounds(); results.forEach(p => b.extend({ lat: p.ll[0], lng: p.ll[1] })); const vb = map.getBounds(); const seen = vb ? results.filter(p => vb.contains({ lat: p.ll[0], lng: p.ll[1] })).length : 0;
+      if (seen < Math.ceil(results.length / 2)) { if (results.length > 1) map.fitBounds(b, { left: 20, right: 20, top: 40, bottom: 40 }); else map.panTo(b.getCenter()); } }
   } catch (e) {}
 }
 
@@ -482,9 +483,8 @@ async function openDetail(id) {
     clearLines(); rs.forEach((r, k) => drawRoute(r, fl[k], r && r.mins === best));
   };
   paint(p._details);
-  const fit = () => { const b = new google.maps.LatLngBounds(); b.extend({ lat: p.ll[0], lng: p.ll[1] }); flatsOn().forEach(f => b.extend({ lat: f.ll[0], lng: f.ll[1] }));
-    const wide = innerWidth > 760; map.fitBounds(b, { left: 40, top: 60, bottom: 60, right: wide ? 410 : 40 }); };
-  fit();
+  const vb = map.getBounds();   // only move the map if the place is off screen; never zoom
+  if (vb && !vb.contains({ lat: p.ll[0], lng: p.ll[1] })) map.panTo({ lat: p.ll[0], lng: p.ll[1] });
   setHover(id);
   await Promise.all(flatsOn().map(f => route(f.ll, p.ll)));
   if (sel === id) paint(p._details);

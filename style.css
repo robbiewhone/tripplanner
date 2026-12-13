@@ -71,10 +71,15 @@ table.cmp{width:100%;border-collapse:collapse;font-size:13px}
 .mk .pin{width:14px;height:14px;border-radius:50%;border:2px solid #fff;box-shadow:0 1px 4px #0006;transition:transform .12s}
 .mk.flat .pin{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;color:#fff;font-size:15px}
 .mk.res .pin{width:22px;height:22px;background:#d93025;color:#fff;font-size:11px;font-weight:700;display:grid;place-items:center}
-.mk.saved .pin{background:#e09b00!important;width:20px;height:20px;display:grid;place-items:center;color:#fff;font-size:11px}
+.mk.saved .pin{background:#f5a400!important;width:24px;height:24px;display:grid;place-items:center;color:#fff;font-size:13px;border:2px solid #fff;box-shadow:0 0 0 3px #f5a40055,0 2px 6px #0005}
+.mk.saved .lbl{display:block;bottom:auto;top:calc(100% + 3px);background:#fff8e6;color:#8a5a00;font-size:11px;padding:2px 6px;box-shadow:0 1px 3px #0002}
+.mk.saved.hl .lbl{background:#fff;color:#17181c;font-size:12px}
 .mk .lbl{position:absolute;left:50%;bottom:calc(100% + 6px);transform:translateX(-50%);background:#fff;padding:4px 8px;border-radius:7px;box-shadow:0 2px 8px #0003;white-space:nowrap;font-size:12px;font-weight:600;display:none;pointer-events:none}
 .mk:hover .lbl,.mk.hl .lbl{display:block}
 .mk:hover .pin,.mk.hl .pin{transform:scale(1.35)}
+.mk.hl{z-index:5000!important}
+.mk.hl .pin{animation:glow 1.1s ease-in-out infinite}
+@keyframes glow{0%,100%{box-shadow:0 0 0 4px #2563eb55,0 0 14px 4px #2563eb88}50%{box-shadow:0 0 0 9px #2563eb22,0 0 22px 8px #2563eb55}}
 .mk.dim{opacity:.35}
 .empty{padding:16px;text-align:center;color:#888;border:1px dashed #ddd;border-radius:11px;font-size:13px}
 details summary{cursor:pointer;color:#555;font-size:13px;margin:10px 0}
